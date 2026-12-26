@@ -1,0 +1,15 @@
+[package]
+name = "eva-cli"
+version.workspace = true
+edition.workspace = true
+description = "CLI frontend for E.V.A."
+
+[[bin]]
+name = "eva"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eva-core = { path = "../eva-core" }
+serde_json.workspace = true

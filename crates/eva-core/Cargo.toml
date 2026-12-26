@@ -1,0 +1,16 @@
+[package]
+name = "eva-core"
+version.workspace = true
+edition.workspace = true
+description = "Core brain, continuous memory, world model, skills, learning, and Windows guardian for E.V.A."
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+ureq.workspace = true
+walkdir.workspace = true
