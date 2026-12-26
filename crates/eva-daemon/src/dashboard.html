@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>E.V.A. — System &amp; Brain Guardian</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a27;
+      --border: #233047;
+      --text: #e6edf7;
+      --muted: #8ea0bb;
+      --accent: #4f9cff;
+      --ok: #36d399;
+      --warn: #fbbd23;
+      --danger: #f87272;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px;
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 18px;
+      padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .controls { display: flex; gap: 10px; align-items: center; }
+    button {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px;
+      font-weight: 600; cursor: pointer; background: var(--panel); color: var(--text);
+    }
+    button.stop { background: #471c22; border-color: var(--danger); color: #ffd4d4; }
+    button.resume { background: #12382c; border-color: var(--ok); color: #d3ffef; }
+    button.sm { padding: 4px 10px; font-size: 12px; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card h2 {
+      margin: 0 0 10px 0; font-size: 14px; color: var(--accent);
+      text-transform: uppercase; letter-spacing: 0.6px;
+    }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600;
+    }
+    .ok { background: #13392b; color: var(--ok); }
+    .warn { background: #3f3112; color: var(--warn); }
+    .bad { background: #471c22; color: var(--danger); }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li {
+      padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05);
+      font-size: 13px; display: flex; justify-content: space-between; gap: 8px;
+    }
+    li:last-child { border-bottom: none; }
+    .mono { font-family: Consolas, monospace; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>E.V.A. — Evolving Virtual Assistant</h1>
+      <div class="sub" id="subtitle">Loading local guardian state...</div>
+    </div>
+    <div class="controls">
+      <span id="brainBadge" class="badge warn">Checking...</span>
+      <span id="stopBadge" class="badge ok">Actions: Active</span>
+      <button id="toggleStopBtn" class="stop" onclick="toggleStop()">Global Stop</button>
+      <button onclick="runWatchdogTick()">Run Watchdog</button>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><h2>Drives &amp; RAM</h2><ul id="drives"></ul></div>
+    <div class="card"><h2>Brain &amp; Memory Stats</h2><ul id="stats"></ul></div>
+    <div class="card"><h2>Watchdog Events</h2><ul id="watchdog"></ul></div>
+    <div class="card"><h2>Personal World Model</h2><ul id="world"></ul></div>
+    <div class="card"><h2>Skills &amp; Work Modes</h2><ul id="skills"></ul></div>
+    <div class="card"><h2>Quarantine Batches</h2><ul id="quarantine"></ul></div>
+    <div class="card"><h2>Work Sessions</h2><ul id="sessions"></ul></div>
+    <div class="card"><h2>External Consultations</h2><ul id="consultations"></ul></div>
+  </div>
+
+  <script>
+    let globalStop = false;
+
+    async function jget(url) {
+      const r = await fetch(url);
+      return await r.json();
+    }
+
+    async function toggleStop() {
+      const ep = globalStop ? "/api/resume" : "/api/stop";
+      await fetch(ep, { method: "POST" });
+      await refreshAll();
+    }
+
+    async function runWatchdogTick() {
+      await fetch("/api/watchdog/tick", { method: "POST" });
+      await refreshAll();
+    }
+
+    async function approveFact(id) {
+      await fetch("/api/world/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id })
+      });
+      await refreshAll();
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    async function refreshAll() {
+      const st = await jget("/api/status");
+      globalStop = !!st.global_stop;
+      document.getElementById("subtitle").textContent = `DB: ${st.db_path} • Brain: ${st.llm_url}`;
+      const bb = document.getElementById("brainBadge");
+      bb.textContent = st.llm_online ? "LLM: ONLINE" : "LLM: OFFLINE";
+      bb.className = "badge " + (st.llm_online ? "ok" : "warn");
+
+      const sb = document.getElementById("stopBadge");
+      sb.textContent = globalStop ? "GLOBAL STOP ACTIVE" : "Authority: Normal";
+      sb.className = "badge " + (globalStop ? "bad" : "ok");
+
+      const btn = document.getElementById("toggleStopBtn");
+      btn.textContent = globalStop ? "Resume Actions" : "Global Stop";
+      btn.className = globalStop ? "resume" : "stop";
+
+      const drivesHtml = [`<li><span>RAM Used</span><span class="mono">${st.ram_used_gb} / ${st.ram_total_gb} GB</span></li>`];
+      for (const d of st.drives) {
+        const cls = d.low_space_warning ? "bad" : "ok";
+        drivesHtml.push(`<li><span>${esc(d.mount)}</span><span class="badge ${cls}">${d.free_gb} GB free (${d.free_percent}%)</span></li>`);
+      }
+      document.getElementById("drives").innerHTML = drivesHtml.join("");
+
+      const b = st.brain;
+      document.getElementById("stats").innerHTML = [
+        `<li><span>Conversations / Messages</span><span class="mono">${b.conversations} / ${b.messages}</span></li>`,
+        `<li><span>Memories</span><span class="mono">${b.memories}</span></li>`,
+        `<li><span>World Facts (verified / pending)</span><span class="mono">${b.world_facts_verified} / ${b.world_facts_pending}</span></li>`,
+        `<li><span>Knowledge Docs / Chunks</span><span class="mono">${st.knowledge_docs} / ${st.knowledge_chunks}</span></li>`,
+        `<li><span>Feedback / Training Examples</span><span class="mono">${b.feedback_count} / ${b.training_examples}</span></li>`
+      ].join("");
+
+      const wd = await jget("/api/watchdog");
+      document.getElementById("watchdog").innerHTML = wd.length
+        ? wd.map(e => `<li><span>${esc(e.summary)}</span><span class="badge ${e.severity === "warn" ? "warn" : "ok"}">${esc(e.category)}</span></li>`).join("")
+        : `<li><span class="mono">No watchdog events yet.</span></li>`;
+
+      const wf = await jget("/api/world");
+      document.getElementById("world").innerHTML = wf.length
+        ? wf.slice(0, 12).map(f => {
+            const btn = f.approval_status === "inferred_pending"
+              ? `<button class="sm resume" onclick="approveFact(${f.id})">Approve</button>`
+              : `<span class="badge ok">${esc(f.approval_status)}</span>`;
+            return `<li><span>${esc(f.subject)}.${esc(f.predicate)} = ${esc(f.object_value)}</span>${btn}</li>`;
+          }).join("")
+        : `<li><span class="mono">No world facts yet.</span></li>`;
+
+      const sk = await jget("/api/skills");
+      document.getElementById("skills").innerHTML = sk.map(s =>
+        `<li><span>${esc(s.name)} <span class="mono">(${esc(s.id)})</span></span><span class="badge ${s.status === "approved" || s.status === "active" ? "ok" : "warn"}">${esc(s.status)}</span></li>`
+      ).join("");
+
+      const q = await jget("/api/quarantine");
+      document.getElementById("quarantine").innerHTML = q.length
+        ? q.slice(0, 8).map(x => `<li><span>${esc(x.batch_id)} (${x.file_count} files)</span><span class="mono">${esc(x.status)}</span></li>`).join("")
+        : `<li><span class="mono">Quarantine is empty.</span></li>`;
+
+      const ws = await jget("/api/sessions");
+      document.getElementById("sessions").innerHTML = ws.length
+        ? ws.slice(0, 8).map(x => `<li><span>[${esc(x.project_name || "general")}] ${esc(x.summary)}</span></li>`).join("")
+        : `<li><span class="mono">No work sessions recorded.</span></li>`;
+
+      const cs = await jget("/api/consultations");
+      document.getElementById("consultations").innerHTML = cs.length
+        ? cs.slice(0, 6).map(x => `<li><span>#${x.id} ${esc(x.problem)}</span><span class="mono">${esc(x.provider_profile)}</span></li>`).join("")
+        : `<li><span class="mono">No external consultations yet.</span></li>`;
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 15000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[package]
+name = "eva-daemon"
+version.workspace = true
+edition.workspace = true
+description = "Continuous background Guardian daemon and local web dashboard for E.V.A."
+
+[[bin]]
+name = "eva-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eva-core = { path = "../eva-core" }
+serde_json.workspace = true

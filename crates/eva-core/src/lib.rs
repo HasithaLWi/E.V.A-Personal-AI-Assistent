@@ -1,9 +1,14 @@
 pub mod agent;
 pub mod authority;
+pub mod coding;
 pub mod config;
 pub mod guardian;
 pub mod learning;
 pub mod llm;
 pub mod memory;
+pub mod providers;
 pub mod quarantine;
+pub mod rag;
 pub mod skills;
+pub mod voice;
+pub mod watchdog;

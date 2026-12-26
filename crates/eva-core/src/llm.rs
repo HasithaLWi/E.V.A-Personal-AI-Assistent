@@ -112,7 +112,11 @@ impl LlmClient {
     pub fn health_check(&self) -> bool {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
         let url = format!("{}/health", root);
-        matches!(self.agent.get(&url).call(), Ok(resp) if resp.status() == 200)
+        let quick = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(800))
+            .timeout_read(Duration::from_millis(800))
+            .build();
+        matches!(quick.get(&url).call(), Ok(resp) if resp.status() == 200)
     }
 
     pub fn chat_completion(

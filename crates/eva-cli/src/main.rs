@@ -2,13 +2,19 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use eva_core::agent::{AgentTurnOutput, EvaAgent};
 use eva_core::authority::{self, ActionProposal};
+use eva_core::coding;
 use eva_core::config::EvaConfig;
 use eva_core::guardian;
 use eva_core::learning;
 use eva_core::llm::LlmClient;
 use eva_core::memory::{BrainStore, RetentionPolicy};
+use eva_core::providers;
 use eva_core::quarantine;
+use eva_core::rag;
 use eva_core::skills;
+use eva_core::voice;
+use eva_core::watchdog;
+use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -146,6 +152,54 @@ enum Commands {
         #[command(subcommand)]
         action: BackupAction,
     },
+
+    /// Capture Windows Watchdog snapshots or view detected changes
+    Watchdog {
+        #[command(subcommand)]
+        action: WatchdogAction,
+    },
+
+    /// Ingest and search local technical docs/notes in SQLite FTS5 RAG
+    Knowledge {
+        #[command(subcommand)]
+        action: KnowledgeAction,
+    },
+
+    /// Manage authorized external AI provider profiles (stores env-var names only)
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
+
+    /// Consult an external AI provider with mandatory redaction and Y/N preview
+    Consult {
+        #[command(subcommand)]
+        action: ConsultAction,
+    },
+
+    /// Inspect projects, gather redacted code context, create worktrees, or run tests
+    Code {
+        #[command(subcommand)]
+        action: CodeAction,
+    },
+
+    /// Export approved training examples for Cloud QLoRA fine-tuning
+    Training {
+        #[command(subcommand)]
+        action: TrainingAction,
+    },
+
+    /// Register, list, or activate LoRA adapter model versions
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
+
+    /// Check optional local voice runtimes (whisper.cpp STT / piper TTS)
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -229,6 +283,10 @@ enum SessionAction {
         summary: Vec<String>,
     },
     Last,
+    List {
+        #[arg(default_value_t = 10)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +334,110 @@ enum QuarantineAction {
 #[derive(Subcommand)]
 enum BackupAction {
     Compare { dir_a: PathBuf, dir_b: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum WatchdogAction {
+    /// Capture a snapshot now and diff against the previous baseline
+    Tick {
+        /// Show a Windows toast alert if warning-level changes are found
+        #[arg(long)]
+        notify: bool,
+    },
+    /// Show recent Watchdog events
+    Events {
+        #[arg(default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum KnowledgeAction {
+    /// Index text/code/markdown files into SQLite FTS5 (default: Brain\Knowledge)
+    Ingest { dir: Option<PathBuf> },
+    /// Search indexed knowledge chunks via FTS5
+    Search { query: Vec<String> },
+}
+
+#[derive(Subcommand)]
+enum ProviderAction {
+    /// List configured external/local AI provider profiles
+    List,
+    /// Add or update a provider profile (api_key_env is an env-var name, never a key)
+    Add {
+        id: String,
+        /// anthropic | gemini | openai | groq | local | openai_compat
+        provider: String,
+        label: String,
+        base_url: String,
+        model: String,
+        api_key_env: String,
+    },
+    /// Reset a provider profile status back to 'available'
+    Reset { id: String },
+}
+
+#[derive(Subcommand)]
+enum ConsultAction {
+    /// Show recent external consultation logs
+    List {
+        #[arg(default_value_t = 15)]
+        limit: usize,
+    },
+    /// Ask an authorized provider profile with secret redaction and Y/N preview
+    Ask {
+        profile_id: String,
+        #[arg(long, default_value = "technical consultation")]
+        problem: String,
+        question: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CodeAction {
+    /// Scan a project directory and summarize type, manifests, and file counts
+    Scan { path: PathBuf },
+    /// Collect compact, secret-redacted code context matching query terms
+    Context { path: PathBuf, query: Vec<String> },
+    /// Create an isolated Git branch + worktree (requires Y/N confirmation)
+    Worktree {
+        repo: PathBuf,
+        branch: String,
+        dir: PathBuf,
+    },
+    /// Run allowlisted project tests (cargo/mvn/pytest/npm; requires Y/N confirmation)
+    Test { path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum TrainingAction {
+    /// Export approved training_examples rows to Brain\Memory\training_dataset.jsonl
+    Export,
+}
+
+#[derive(Subcommand)]
+enum ModelAction {
+    /// List registered LoRA adapter versions
+    List,
+    /// Register a GGUF LoRA adapter candidate
+    Register {
+        version: String,
+        adapter_path: PathBuf,
+        #[arg(long, default_value = "Qwen/Qwen3-1.7B")]
+        base_model: String,
+        #[arg(long, default_value_t = 0.0)]
+        score: f64,
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+    /// Activate a registered adapter (updates SQLite + active-adapter.txt for start-brain.cmd)
+    Activate { version: String },
+}
+
+#[derive(Subcommand)]
+enum VoiceAction {
+    /// Check whether whisper.cpp and piper binaries exist in D:\PersonalAI\Runtime
+    Status,
 }
 
 fn main() -> Result<()> {
@@ -720,9 +882,41 @@ fn main() -> Result<()> {
                         s.project_name.as_deref().unwrap_or("general"),
                         s.summary
                     );
+                    if let Some(ref raw) = s.snapshot_json {
+                        if let Ok(act) = serde_json::from_str::<watchdog::ProjectActivity>(raw) {
+                            if !act.active_dev_tools.is_empty() {
+                                println!("Active dev tools: {}", act.active_dev_tools.join(", "));
+                            }
+                            if !act.git_changes.is_empty() {
+                                println!("Git changes: {}", act.git_changes.join(" | "));
+                            }
+                            if !act.recent_files.is_empty() {
+                                println!("Recent files: {}", act.recent_files.join(", "));
+                            }
+                            if !act.latest_backups.is_empty() {
+                                println!("Latest backups: {}", act.latest_backups.join(", "));
+                            }
+                        }
+                    }
                 }
                 None => println!("No saved work sessions yet."),
             },
+            SessionAction::List { limit } => {
+                let sessions = store.list_work_sessions(limit)?;
+                if sessions.is_empty() {
+                    println!("No saved work sessions yet.");
+                } else {
+                    for s in sessions {
+                        println!(
+                            "#{} [{} | {}] {}",
+                            s.id,
+                            s.started_at,
+                            s.project_name.as_deref().unwrap_or("general"),
+                            s.summary
+                        );
+                    }
+                }
+            }
         },
         Commands::Temp { path } => {
             let report = guardian::scan_temp_storage(path.as_deref(), 50_000)?;
@@ -917,6 +1111,281 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Watchdog { action } => match action {
+            WatchdogAction::Tick { notify } => {
+                let (snap, diff) = watchdog::run_watchdog_tick_with_notify(&cfg, &store, notify)?;
+                println!(
+                    "Watchdog snapshot saved: C: {:.2} GB free, {} startup, {} tasks, {} active services, {} updater(s)",
+                    snap.c_free_gb,
+                    snap.startup_entries.len(),
+                    snap.scheduled_tasks.len(),
+                    snap.running_services.len(),
+                    snap.active_updaters.len()
+                );
+                if let Some(d) = diff {
+                    println!(
+                        "Changes vs previous: has_changes={} | C: delta={:+.2} GB | startup +{} -{} | tasks +{} -{} | updaters +{} -{} | services +{} -{}",
+                        d.has_changes(),
+                        d.c_free_delta_gb,
+                        d.added_startup.len(),
+                        d.removed_startup.len(),
+                        d.added_tasks.len(),
+                        d.removed_tasks.len(),
+                        d.added_updaters.len(),
+                        d.removed_updaters.len(),
+                        d.started_services.len(),
+                        d.stopped_services.len()
+                    );
+                } else {
+                    println!("Initial Watchdog baseline recorded.");
+                }
+            }
+            WatchdogAction::Events { limit } => {
+                let events = store.recent_watchdog_events(limit)?;
+                if events.is_empty() {
+                    println!("No Watchdog events recorded yet.");
+                } else {
+                    for e in events {
+                        println!(
+                            "#{} [{} | {} | {}] {}",
+                            e.id, e.created_at, e.severity, e.category, e.summary
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Knowledge { action } => match action {
+            KnowledgeAction::Ingest { dir } => {
+                let rep = rag::ingest_knowledge_dir(&cfg, &mut store, dir.as_deref())?;
+                println!(
+                    "RAG ingest complete: scanned={}, indexed={}, skipped_unchanged={}, removed_missing={}, chunks_written={}",
+                    rep.scanned_files, rep.indexed_files, rep.skipped_unchanged, rep.removed_missing, rep.total_chunks_written
+                );
+            }
+            KnowledgeAction::Search { query } => {
+                let q = query.join(" ");
+                let hits = rag::search_knowledge(&store, &q, 8)?;
+                if hits.is_empty() {
+                    println!("No matching knowledge chunks for '{}'.", q);
+                } else {
+                    for h in hits {
+                        let preview: String = h.content.replace('\n', " ").chars().take(180).collect();
+                        println!("- {} [chunk #{}]: {}", h.path, h.chunk_index, preview);
+                    }
+                }
+            }
+        },
+        Commands::Provider { action } => match action {
+            ProviderAction::List => {
+                let list = store.list_provider_profiles()?;
+                if list.is_empty() {
+                    println!("No provider profiles configured yet.");
+                } else {
+                    for p in list {
+                        println!(
+                            "- {} [{} | {}] {} -> {} (model={}, key_env={})",
+                            p.id, p.provider, p.status, p.label, p.base_url, p.model, p.api_key_env
+                        );
+                    }
+                }
+            }
+            ProviderAction::Add {
+                id,
+                provider,
+                label,
+                base_url,
+                model,
+                api_key_env,
+            } => {
+                store.upsert_provider_profile(
+                    &id,
+                    &provider,
+                    &label,
+                    &base_url,
+                    &model,
+                    &api_key_env,
+                )?;
+                println!(
+                    "Saved provider profile '{}' ({} / {}, key env var '{}').",
+                    id, provider, model, api_key_env
+                );
+            }
+            ProviderAction::Reset { id } => {
+                store.set_provider_status(&id, "available", None)?;
+                println!("Provider profile '{}' reset to 'available'.", id);
+            }
+        },
+        Commands::Consult { action } => match action {
+            ConsultAction::List { limit } => {
+                let rows = store.recent_consultations(limit)?;
+                if rows.is_empty() {
+                    println!("No external consultations logged yet.");
+                } else {
+                    for r in rows {
+                        let preview: String = r.external_advice.replace('\n', " ").chars().take(120).collect();
+                        println!(
+                            "#{} [{} | {} | {}] {}: {}",
+                            r.id, r.created_at, r.provider_profile, r.outcome, r.problem, preview
+                        );
+                    }
+                }
+            }
+            ConsultAction::Ask {
+                profile_id,
+                problem,
+                question,
+            } => {
+                let q = question.join(" ");
+                if q.trim().is_empty() {
+                    anyhow::bail!("Provide a question to send to '{}'.", profile_id);
+                }
+                let route = providers::recommend_route(&q);
+                println!("Routing hint: {}", route);
+                let (cid, resp) = providers::consult_provider(
+                    &cfg,
+                    &store,
+                    &profile_id,
+                    &problem,
+                    &q,
+                    &prompt_user_confirm,
+                )?;
+                println!(
+                    "\n[Consultation #{} | {} / {}]\n{}",
+                    cid, resp.provider_id, resp.model, resp.content
+                );
+            }
+        },
+        Commands::Code { action } => match action {
+            CodeAction::Scan { path } => {
+                let rep = coding::scan_project(&path)?;
+                println!(
+                    "Project: {} ({})\nFiles: {} | Manifests: {:?}",
+                    rep.path, rep.project_type, rep.total_files, rep.key_manifests
+                );
+                let mut exts: Vec<_> = rep.extension_counts.iter().collect();
+                exts.sort_by(|a, b| b.1.cmp(a.1));
+                for (ext, count) in exts.into_iter().take(10) {
+                    println!("  .{}: {}", ext, count);
+                }
+            }
+            CodeAction::Context { path, query } => {
+                let q = query.join(" ");
+                let snippets = coding::collect_code_context(&path, &q, 6000)?;
+                if snippets.is_empty() {
+                    println!("No matching code context snippets found for '{}'.", q);
+                } else {
+                    for s in snippets {
+                        println!("--- {} ---\n{}\n", s.file, s.content);
+                    }
+                }
+            }
+            CodeAction::Worktree { repo, branch, dir } => {
+                let msg = coding::create_isolated_worktree(
+                    &store,
+                    &repo,
+                    &branch,
+                    &dir,
+                    &prompt_user_confirm,
+                )?;
+                println!("{}", msg);
+            }
+            CodeAction::Test { path } => {
+                let res = coding::run_project_tests(&store, &path, &prompt_user_confirm)?;
+                println!(
+                    "Runner: {} | succeeded={} | exit_code={:?}\n{}",
+                    res.runner, res.succeeded, res.exit_code, res.output_preview
+                );
+            }
+        },
+        Commands::Training { action } => match action {
+            TrainingAction::Export => {
+                let examples = store.list_approved_training_examples()?;
+                let out_path = cfg.memory_dir.join("training_dataset.jsonl");
+                std::fs::create_dir_all(&cfg.memory_dir)?;
+                let mut file = std::fs::File::create(&out_path)?;
+                let mut ids = Vec::with_capacity(examples.len());
+                for ex in &examples {
+                    let expected: Value = serde_json::from_str(&ex.expected_json)
+                        .unwrap_or_else(|_| Value::String(ex.expected_json.clone()));
+                    let context: Value = serde_json::from_str(&ex.context_json)
+                        .unwrap_or_else(|_| Value::String(ex.context_json.clone()));
+                    let line = json!({
+                        "id": ex.id,
+                        "instruction": ex.instruction,
+                        "context": context,
+                        "expected": expected,
+                        "source": ex.source,
+                    });
+                    serde_json::to_writer(&mut file, &line)?;
+                    file.write_all(b"\n")?;
+                    ids.push(ex.id);
+                }
+                store.mark_training_examples_exported(&ids)?;
+                println!(
+                    "Exported {} approved training example(s) to {}",
+                    ids.len(),
+                    out_path.display()
+                );
+            }
+        },
+        Commands::Model { action } => match action {
+            ModelAction::List => {
+                let models = store.list_model_versions()?;
+                if models.is_empty() {
+                    println!("No LoRA adapter versions registered yet.");
+                } else {
+                    for m in models {
+                        println!(
+                            "- {} [{}] base={} score={:.3} path={} {}",
+                            m.version, m.status, m.base_model, m.eval_score, m.adapter_path, m.notes
+                        );
+                    }
+                }
+            }
+            ModelAction::Register {
+                version,
+                adapter_path,
+                base_model,
+                score,
+                notes,
+            } => {
+                let p = adapter_path.to_string_lossy().to_string();
+                store.register_model_version(&version, &base_model, &p, score, &notes)?;
+                println!(
+                    "Registered model adapter '{}' (base={}, score={:.3}) -> {}",
+                    version, base_model, score, p
+                );
+            }
+            ModelAction::Activate { version } => {
+                match store.activate_model_version(&version)? {
+                    Some(mv) => {
+                        std::fs::create_dir_all(&cfg.adapters_dir)?;
+                        let ptr_path = cfg.adapters_dir.join("active-adapter.txt");
+                        std::fs::write(&ptr_path, mv.adapter_path.trim())?;
+                        println!(
+                            "Activated model version '{}' -> {}\nUpdated pointer: {}",
+                            mv.version,
+                            mv.adapter_path,
+                            ptr_path.display()
+                        );
+                    }
+                    None => anyhow::bail!("Model version '{}' not found.", version),
+                }
+            }
+        },
+        Commands::Voice { action } => match action {
+            VoiceAction::Status => {
+                let st = voice::check_voice_status();
+                println!(
+                    "Whisper STT ({}): {}\nPiper TTS ({}): {}\nNote: {}",
+                    st.whisper_dir,
+                    if st.whisper_ready { "READY" } else { "NOT INSTALLED" },
+                    st.piper_dir,
+                    if st.piper_ready { "READY" } else { "NOT INSTALLED" },
+                    st.note
+                );
+            }
+        },
     }
 
     Ok(())
@@ -967,6 +1436,8 @@ fn cmd_status(cfg: &EvaConfig, store: &BrainStore) -> Result<()> {
         active_q
     );
     println!("Database: {}", cfg.db_path.display());
+    let (knowledge_docs, knowledge_chunks) = store.knowledge_doc_count().unwrap_or((0, 0));
+    let watchdog_events = store.recent_watchdog_events(50).map(|v| v.len()).unwrap_or(0);
     println!(
         "Brain Stats: {} convs, {} msgs, {} memories, {} verified facts ({} pending), {} skills, {} feedback",
         stats.conversations,
@@ -976,6 +1447,10 @@ fn cmd_status(cfg: &EvaConfig, store: &BrainStore) -> Result<()> {
         stats.world_facts_pending,
         stats.skills,
         stats.feedback_count
+    );
+    println!(
+        "Knowledge RAG: {} doc(s), {} chunk(s) | Watchdog Events (recent): {}",
+        knowledge_docs, knowledge_chunks, watchdog_events
     );
     if let Some(c) = convs.first() {
         println!("Active Conversation: #{} ({})", c.id, c.title);

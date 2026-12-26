@@ -214,6 +214,71 @@ pub struct QuarantineItem {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogEvent {
+    pub id: i64,
+    pub severity: String,
+    pub category: String,
+    pub summary: String,
+    pub details_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeChunkHit {
+    pub path: String,
+    pub chunk_index: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsultationRecord {
+    pub id: i64,
+    pub problem: String,
+    pub provider_profile: String,
+    pub redacted_question: String,
+    pub external_advice: String,
+    pub local_evaluation: String,
+    pub outcome: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelVersion {
+    pub version: String,
+    pub base_model: String,
+    pub adapter_path: String,
+    pub eval_score: f64,
+    pub status: String,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainingExampleRecord {
+    pub id: i64,
+    pub instruction: String,
+    pub context_json: String,
+    pub expected_json: String,
+    pub source: String,
+    pub approved: bool,
+    pub exported: bool,
+    pub created_at: String,
+}
+
 fn normalize_app_token(s: &str) -> String {
     let lower = s.trim().to_lowercase();
     let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
@@ -498,6 +563,88 @@ impl BrainStore {
                 size_bytes INTEGER NOT NULL,
                 sha256 TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'quarantined',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchdog_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_json TEXT NOT NULL,
+                c_free_gb REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchdog_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS knowledge_docs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                sha256 TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL REFERENCES knowledge_docs(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+                path,
+                content,
+                content='knowledge_chunks',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN
+                INSERT INTO knowledge_chunks_fts(rowid, path, content)
+                VALUES (new.id, new.path, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN
+                INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, path, content)
+                VALUES('delete', old.id, old.path, old.content);
+            END;
+
+            CREATE TABLE IF NOT EXISTS provider_profiles (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                label TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                model TEXT NOT NULL,
+                api_key_env TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'available',
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS consultations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                problem TEXT NOT NULL,
+                provider_profile TEXT NOT NULL,
+                redacted_question TEXT NOT NULL,
+                external_advice TEXT NOT NULL,
+                local_evaluation TEXT NOT NULL DEFAULT 'pending_verification',
+                outcome TEXT NOT NULL DEFAULT 'recorded',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS model_versions (
+                version TEXT PRIMARY KEY,
+                base_model TEXT NOT NULL,
+                adapter_path TEXT NOT NULL,
+                eval_score REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'candidate',
+                notes TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
             "#,
@@ -1398,6 +1545,397 @@ impl BrainStore {
             params![status, batch_id],
         )?;
         Ok(())
+    }
+
+    // --- Watchdog (Phase 3) ---
+
+    pub fn latest_watchdog_snapshot(&self) -> Result<Option<(String, f64, String)>> {
+        self.conn
+            .query_row(
+                "SELECT snapshot_json, c_free_gb, created_at FROM watchdog_snapshots ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn save_watchdog_snapshot(&self, snapshot_json: &str, c_free_gb: f64) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO watchdog_snapshots (snapshot_json, c_free_gb, created_at) VALUES (?1, ?2, ?3)",
+            params![snapshot_json, c_free_gb, now],
+        )?;
+        // Keep only the latest 30 snapshots so eva.db stays lean
+        self.conn.execute(
+            "DELETE FROM watchdog_snapshots WHERE id NOT IN (SELECT id FROM watchdog_snapshots ORDER BY id DESC LIMIT 30)",
+            [],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn log_watchdog_event(
+        &self,
+        severity: &str,
+        category: &str,
+        summary: &str,
+        details_json: &str,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO watchdog_events (severity, category, summary, details_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![severity, category, summary, details_json, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_watchdog_events(&self, limit: usize) -> Result<Vec<WatchdogEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, severity, category, summary, details_json, created_at FROM watchdog_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(WatchdogEvent {
+                    id: r.get(0)?,
+                    severity: r.get(1)?,
+                    category: r.get(2)?,
+                    summary: r.get(3)?,
+                    details_json: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // --- Knowledge / RAG (Phase 3) ---
+
+    pub fn get_knowledge_doc_hash(&self, path: &str) -> Result<Option<(i64, String)>> {
+        self.conn
+            .query_row(
+                "SELECT id, sha256 FROM knowledge_docs WHERE path = ?1",
+                params![path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn replace_knowledge_doc(&mut self, path: &str, sha256: &str, chunks: &[String]) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        if let Some(old_id) = tx
+            .query_row(
+                "SELECT id FROM knowledge_docs WHERE path = ?1",
+                params![path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            tx.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?1", params![old_id])?;
+            tx.execute(
+                "UPDATE knowledge_docs SET sha256 = ?1, chunk_count = ?2, updated_at = ?3 WHERE id = ?4",
+                params![sha256, chunks.len() as i64, now, old_id],
+            )?;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO knowledge_chunks (doc_id, path, chunk_index, content) VALUES (?1, ?2, ?3, ?4)",
+                    params![old_id, path, idx as i64, chunk],
+                )?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO knowledge_docs (path, sha256, chunk_count, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params![path, sha256, chunks.len() as i64, now],
+            )?;
+            let doc_id = tx.last_insert_rowid();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO knowledge_chunks (doc_id, path, chunk_index, content) VALUES (?1, ?2, ?3, ?4)",
+                    params![doc_id, path, idx as i64, chunk],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn search_knowledge_chunks(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeChunkHit>> {
+        let Some(fts_query) = build_fts_query(query.trim()) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT c.path, c.chunk_index, c.content
+            FROM knowledge_chunks_fts f
+            JOIN knowledge_chunks c ON c.id = f.rowid
+            WHERE knowledge_chunks_fts MATCH ?1
+            ORDER BY bm25(knowledge_chunks_fts)
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![fts_query, limit as i64], |r| {
+                Ok(KnowledgeChunkHit {
+                    path: r.get(0)?,
+                    chunk_index: r.get(1)?,
+                    content: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn knowledge_doc_count(&self) -> Result<(i64, i64)> {
+        let docs: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM knowledge_docs", [], |r| r.get(0))?;
+        let chunks: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))?;
+        Ok((docs, chunks))
+    }
+
+    pub fn list_knowledge_doc_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM knowledge_docs")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_knowledge_doc(&mut self, path: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let doc_id = tx
+            .query_row(
+                "SELECT id FROM knowledge_docs WHERE path = ?1",
+                params![path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(id) = doc_id {
+            tx.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?1", params![id])?;
+            tx.execute("DELETE FROM knowledge_docs WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // --- Provider Profiles & Consultations (Phase 4) ---
+
+    pub fn upsert_provider_profile(
+        &self,
+        id: &str,
+        provider: &str,
+        label: &str,
+        base_url: &str,
+        model: &str,
+        api_key_env: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            r#"
+            INSERT INTO provider_profiles (id, provider, label, base_url, model, api_key_env, status, last_error, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'available', NULL, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+                provider = excluded.provider,
+                label = excluded.label,
+                base_url = excluded.base_url,
+                model = excluded.model,
+                api_key_env = excluded.api_key_env,
+                updated_at = excluded.updated_at
+            "#,
+            params![id, provider, label, base_url, model, api_key_env, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_provider_profiles(&self) -> Result<Vec<ProviderProfile>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider, label, base_url, model, api_key_env, status, last_error, updated_at FROM provider_profiles ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProviderProfile {
+                    id: r.get(0)?,
+                    provider: r.get(1)?,
+                    label: r.get(2)?,
+                    base_url: r.get(3)?,
+                    model: r.get(4)?,
+                    api_key_env: r.get(5)?,
+                    status: r.get(6)?,
+                    last_error: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_provider_status(&self, id: &str, status: &str, last_error: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE provider_profiles SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+            params![status, last_error, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_consultation(
+        &self,
+        problem: &str,
+        provider_profile: &str,
+        redacted_question: &str,
+        external_advice: &str,
+        local_evaluation: &str,
+        outcome: &str,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO consultations (problem, provider_profile, redacted_question, external_advice, local_evaluation, outcome, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![problem, provider_profile, redacted_question, external_advice, local_evaluation, outcome, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_consultations(&self, limit: usize) -> Result<Vec<ConsultationRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, problem, provider_profile, redacted_question, external_advice, local_evaluation, outcome, created_at FROM consultations ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(ConsultationRecord {
+                    id: r.get(0)?,
+                    problem: r.get(1)?,
+                    provider_profile: r.get(2)?,
+                    redacted_question: r.get(3)?,
+                    external_advice: r.get(4)?,
+                    local_evaluation: r.get(5)?,
+                    outcome: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // --- Training Export & Model Version Registry (Phase 5) ---
+
+    pub fn list_approved_training_examples(&self) -> Result<Vec<TrainingExampleRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, instruction, context_json, expected_json, source, approved, exported, created_at FROM training_examples WHERE approved = 1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TrainingExampleRecord {
+                    id: r.get(0)?,
+                    instruction: r.get(1)?,
+                    context_json: r.get(2)?,
+                    expected_json: r.get(3)?,
+                    source: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    exported: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_training_examples_exported(&self, ids: &[i64]) -> Result<()> {
+        for id in ids {
+            self.conn.execute(
+                "UPDATE training_examples SET exported = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn register_model_version(
+        &self,
+        version: &str,
+        base_model: &str,
+        adapter_path: &str,
+        eval_score: f64,
+        notes: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            r#"
+            INSERT INTO model_versions (version, base_model, adapter_path, eval_score, status, notes, created_at)
+            VALUES (?1, ?2, ?3, ?4, 'candidate', ?5, ?6)
+            ON CONFLICT(version) DO UPDATE SET
+                base_model = excluded.base_model,
+                adapter_path = excluded.adapter_path,
+                eval_score = excluded.eval_score,
+                notes = excluded.notes
+            "#,
+            params![version, base_model, adapter_path, eval_score, notes, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn activate_model_version(&self, version: &str) -> Result<Option<ModelVersion>> {
+        let found = self
+            .list_model_versions()?
+            .into_iter()
+            .find(|m| m.version == version);
+        let Some(mv) = found else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE model_versions SET status = 'archived' WHERE status = 'active'",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE model_versions SET status = 'active' WHERE version = ?1",
+            params![version],
+        )?;
+        Ok(Some(ModelVersion {
+            status: "active".to_string(),
+            ..mv
+        }))
+    }
+
+    pub fn list_model_versions(&self) -> Result<Vec<ModelVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT version, base_model, adapter_path, eval_score, status, notes, created_at FROM model_versions ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ModelVersion {
+                    version: r.get(0)?,
+                    base_model: r.get(1)?,
+                    adapter_path: r.get(2)?,
+                    eval_score: r.get(3)?,
+                    status: r.get(4)?,
+                    notes: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_work_sessions(&self, limit: usize) -> Result<Vec<WorkSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, started_at, ended_at, project_name, summary, snapshot_json FROM work_sessions ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(WorkSession {
+                    id: row.get(0)?,
+                    started_at: row.get(1)?,
+                    ended_at: row.get(2)?,
+                    project_name: row.get(3)?,
+                    summary: row.get(4)?,
+                    snapshot_json: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // --- Feedback & Training Curation ---

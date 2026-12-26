@@ -12,6 +12,7 @@ pub struct EvaConfig {
     pub knowledge_dir: PathBuf,
     pub backup_dir: PathBuf,
     pub quarantine_dir: PathBuf,
+    pub adapters_dir: PathBuf,
     pub log_dir: PathBuf,
     pub enable_thinking: bool,
     pub temperature: f32,
@@ -52,6 +53,10 @@ impl Default for EvaConfig {
                 std::env::var("EVA_QUARANTINE_DIR")
                     .unwrap_or_else(|_| r"D:\PersonalAI\Backups\Quarantine".to_string()),
             ),
+            adapters_dir: PathBuf::from(
+                std::env::var("EVA_ADAPTERS_DIR")
+                    .unwrap_or_else(|_| r"D:\PersonalAI\Models\Adapters".to_string()),
+            ),
             log_dir: PathBuf::from(
                 std::env::var("EVA_LOG_DIR").unwrap_or_else(|_| r"D:\PersonalAI\Logs".to_string()),
             ),
@@ -79,6 +84,7 @@ impl EvaConfig {
         std::fs::create_dir_all(&self.knowledge_dir)?;
         std::fs::create_dir_all(&self.backup_dir)?;
         std::fs::create_dir_all(&self.quarantine_dir)?;
+        std::fs::create_dir_all(&self.adapters_dir)?;
         std::fs::create_dir_all(&self.log_dir)?;
         Ok(())
     }

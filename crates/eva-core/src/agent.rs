@@ -5,6 +5,7 @@ use crate::learning;
 use crate::llm::{ChatMessage, LlmClient, ToolCall};
 use crate::memory::BrainStore;
 use crate::quarantine;
+use crate::rag;
 use crate::skills;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -376,6 +377,23 @@ impl<'a> EvaAgent<'a> {
                 lines.push(format!("Memory: {}", mems.join("; ")));
             }
         }
+        if let Ok(chunks) = rag::search_knowledge(self.store, user_input, 3) {
+            if !chunks.is_empty() {
+                let snippets: Vec<String> = chunks
+                    .into_iter()
+                    .map(|c| {
+                        let s: String = c.content.replace('\n', " ").chars().take(160).collect();
+                        let fname = Path::new(&c.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&c.path)
+                            .to_string();
+                        format!("[{}] {}", fname, s)
+                    })
+                    .collect();
+                lines.push(format!("Knowledge: {}", snippets.join("; ")));
+            }
+        }
 
         if lines.is_empty() {
             user_input.to_string()
@@ -666,10 +684,12 @@ impl<'a> EvaAgent<'a> {
                 let protected = self.store.list_protected_apps().unwrap_or_default();
                 let skills_list = self.store.list_skills().unwrap_or_default();
                 let last_session = self.store.latest_work_session().ok().flatten();
+                let knowledge = rag::search_knowledge(self.store, query, 4).unwrap_or_default();
                 let payload = json!({
                     "memories": memories,
                     "past_conversations": past_messages,
                     "world_facts": world_facts,
+                    "knowledge": knowledge,
                     "projects": projects,
                     "protected_apps": protected,
                     "skills": skills_list,
