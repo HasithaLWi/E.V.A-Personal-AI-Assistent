@@ -1,14 +1,19 @@
-use crate::authority::{self, ConfirmFn};
+use crate::authority::{self, ActionProposal, ConfirmFn};
 use crate::config::EvaConfig;
 use crate::guardian;
 use crate::learning;
-use crate::llm::{ChatMessage, LlmClient, ToolCall};
+use crate::llm::{ChatMessage, LlmClient, ToolCall, ToolFunctionCall};
 use crate::memory::BrainStore;
+use crate::organizer;
+use crate::providers;
 use crate::quarantine;
 use crate::rag;
+use crate::research;
 use crate::skills;
 use anyhow::Result;
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -21,7 +26,8 @@ Rules:
 3. Never run raw shell commands, permanently delete files, format drives, or disable Windows Defender—refuse clearly.
 4. If multiple projects or targets match and the user was ambiguous, ask which one they mean instead of guessing.
 5. Use recall_memory when the user asks about earlier conversations, preferences, projects, or saved knowledge.
-6. Keep final answers concise, factual, and grounded strictly in tool outputs and local memory."#;
+6. Keep final answers concise, factual, and grounded strictly in tool outputs and local memory.
+7. Answer the user's current question directly; never repeat an earlier cancellation or confirmation message verbatim."#;
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -202,7 +208,57 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web_research",
+                "description": "Search official public docs APIs (crates/stackoverflow/wikipedia) or scrape a public webpage into Knowledge RAG (requires Y/N confirmation).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["search", "scrape"]
+                        },
+                        "query_or_url": {
+                            "type": "string"
+                        },
+                        "save_to_rag": {
+                            "type": "boolean"
+                        }
+                    },
+                    "required": ["mode", "query_or_url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "organize_files",
+                "description": "Sort files in a safe user folder (Downloads/Screenshots) into category subfolders with reversible SQLite undo history (requires Y/N confirmation).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dir": {
+                            "type": "string"
+                        },
+                        "reason": {
+                            "type": "string"
+                        }
+                    },
+                    "required": ["dir"]
+                }
+            }
+        }),
     ]
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingActionProposal {
+    pub proposal_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub proposal: ActionProposal,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +268,8 @@ pub struct AgentTurnOutput {
     pub tool_trace: Vec<String>,
     pub learned_fact_ids: Vec<i64>,
     pub compacted: bool,
+    pub route_hint: &'static str,
+    pub pending_actions: Vec<PendingActionProposal>,
     pub reasoning_preview: Option<String>,
     pub finish_reason: String,
     pub total_prompt_tokens: u64,
@@ -409,6 +467,84 @@ impl<'a> EvaAgent<'a> {
         use_thinking: bool,
         confirm: ConfirmFn<'_>,
     ) -> Result<AgentTurnOutput> {
+        self.run_session_turn_inner(session, user_input, use_thinking, false, confirm)
+    }
+
+    /// Runs a turn in GUI/Web mode: read-only tools execute normally, while Level 2+
+    /// OS mutations are deferred into `pending_actions` with single-use proposal IDs
+    /// so the user can click Approve / Deny directly in the UI.
+    pub fn run_session_turn_deferred(
+        &self,
+        session: &mut ConversationSession,
+        user_input: &str,
+        use_thinking: bool,
+    ) -> Result<AgentTurnOutput> {
+        self.run_session_turn_inner(session, user_input, use_thinking, true, &authority::deny_all)
+    }
+
+    /// Executes a previously deferred tool call after explicit user click-approval in the UI.
+    /// Policy guards (Global Stop, allowlists, protected apps/services) still run inside `execute_with_policy`.
+    pub fn execute_approved_tool(
+        &self,
+        user_prompt: &str,
+        tool_name: &str,
+        arguments_json: &str,
+    ) -> (String, String) {
+        let tc = ToolCall {
+            id: "ui_approved".to_string(),
+            call_type: "function".to_string(),
+            function: ToolFunctionCall {
+                name: tool_name.to_string(),
+                arguments: arguments_json.to_string(),
+            },
+        };
+        let allow_confirmed = |_: &ActionProposal| -> bool { true };
+        self.execute_with_policy(user_prompt, &tc, &allow_confirmed)
+    }
+}
+
+/// Resolves a SQLite-persisted pending UI action proposal (`Approve` or `Deny`),
+/// running full PolicyGate validation if approved and recording the outcome message.
+pub fn resolve_pending_action(
+    cfg: &EvaConfig,
+    store: &BrainStore,
+    proposal_id: &str,
+    approve: bool,
+) -> Result<Option<(bool, String, String)>> {
+    let target_status = if approve { "approved" } else { "denied" };
+    let Some(rec) = store.resolve_pending_action_record(proposal_id, target_status, "")? else {
+        return Ok(None);
+    };
+
+    if approve {
+        let agent = EvaAgent::new(cfg, store);
+        let (decision, result_json) =
+            agent.execute_approved_tool(&rec.user_prompt, &rec.tool_name, &rec.arguments_json);
+        let res_val: Value = serde_json::from_str(&result_json).unwrap_or_else(|_| json!({}));
+        let msg_text = res_val["message"]
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Action [{}]: {}", decision, result_json));
+        let note = format!("✅ Approved `{}`: {}", rec.target, msg_text);
+        let _ = store.append_message(rec.conversation_id, "assistant", &note, Some(&rec.tool_name));
+        Ok(Some((true, decision, note)))
+    } else {
+        let note = format!("Cancelled `{}`.", rec.target);
+        let _ = store.append_message(rec.conversation_id, "assistant", &note, None);
+        Ok(Some((false, "DENIED_BY_USER".to_string(), note)))
+    }
+}
+
+impl<'a> EvaAgent<'a> {
+
+    fn run_session_turn_inner(
+        &self,
+        session: &mut ConversationSession,
+        user_input: &str,
+        use_thinking: bool,
+        defer_mutations: bool,
+        confirm: ConfirmFn<'_>,
+    ) -> Result<AgentTurnOutput> {
         let prompt_with_ctx = self.build_context_header(user_input);
         let mut working_msgs = session.build_prompt_messages(&prompt_with_ctx);
 
@@ -426,6 +562,7 @@ impl<'a> EvaAgent<'a> {
 
         let mut tool_trace = Vec::new();
         let mut tool_names = Vec::new();
+        let mut pending_actions: Vec<PendingActionProposal> = Vec::new();
         let mut total_prompt_tokens = 0u64;
         let mut total_cached_tokens = 0u64;
         let mut total_completion_tokens = 0u64;
@@ -475,11 +612,49 @@ impl<'a> EvaAgent<'a> {
             });
 
             for tc in &reply.tool_calls {
-                let (decision, result_json) = self.execute_with_policy(user_input, tc, confirm);
+                let captured_proposal: RefCell<Option<ActionProposal>> = RefCell::new(None);
+                let capture_deny = |p: &ActionProposal| -> bool {
+                    *captured_proposal.borrow_mut() = Some(p.clone());
+                    false
+                };
+                let (decision, mut result_json) = if defer_mutations {
+                    self.execute_with_policy(user_input, tc, &capture_deny)
+                } else {
+                    self.execute_with_policy(user_input, tc, confirm)
+                };
+
+                let mut trace_decision = decision.clone();
+                if defer_mutations
+                    && (decision == "DENIED_BY_USER" || decision == "BLOCKED_OR_CANCELLED")
+                {
+                    if let Some(prop) = captured_proposal.into_inner() {
+                        let pid = format!(
+                            "act-{}-{}",
+                            chrono::Utc::now().timestamp_millis(),
+                            pending_actions.len() + 1
+                        );
+                        result_json = json!({
+                            "pending_ui_approval": true,
+                            "proposal_id": pid,
+                            "target": prop.target,
+                            "action": prop.action,
+                            "note": "Action paused cleanly waiting for the user to click Approve or Deny in the UI."
+                        })
+                        .to_string();
+                        pending_actions.push(PendingActionProposal {
+                            proposal_id: pid,
+                            tool_name: tc.function.name.clone(),
+                            arguments_json: tc.function.arguments.clone(),
+                            proposal: prop,
+                        });
+                        trace_decision = "PENDING_UI_APPROVAL".to_string();
+                    }
+                }
+
                 tool_names.push(tc.function.name.clone());
                 tool_trace.push(format!(
                     "{}({}) -> {}",
-                    tc.function.name, tc.function.arguments, decision
+                    tc.function.name, tc.function.arguments, trace_decision
                 ));
                 working_msgs.push(ChatMessage::tool_result(
                     &tc.id,
@@ -487,11 +662,25 @@ impl<'a> EvaAgent<'a> {
                     result_json,
                 ));
             }
+            if defer_mutations && !pending_actions.is_empty() {
+                break;
+            }
         }
 
-        let answer = final_answer.unwrap_or_else(|| {
-            "Reached tool step limit for this turn; check the tool trace above.".to_string()
-        });
+        let answer = if !pending_actions.is_empty() {
+            let targets: Vec<String> = pending_actions
+                .iter()
+                .map(|a| format!("**{}** (`{}`)", a.proposal.target, a.proposal.action))
+                .collect();
+            format!(
+                "Ready to run {} — click **Approve** or **Deny** below.",
+                targets.join(", ")
+            )
+        } else {
+            final_answer.unwrap_or_else(|| {
+                "Reached tool step limit for this turn; check the tool trace above.".to_string()
+            })
+        };
 
         // Persist L3 full turn on disk (0 RAM overhead for past turns).
         let tool_sum_str = if tool_names.is_empty() {
@@ -515,11 +704,26 @@ impl<'a> EvaAgent<'a> {
             tool_names,
         });
 
+        for p in &pending_actions {
+            let _ = self.store.save_pending_action(
+                &p.proposal_id,
+                session.conversation_id,
+                user_input,
+                &p.tool_name,
+                &p.arguments_json,
+                p.proposal.level as i64,
+                &p.proposal.action,
+                &p.proposal.target,
+                &p.proposal.details,
+            );
+        }
+
         // L1 -> L2 rolling compaction when L1 exceeds turn limit or token budget.
         let compacted = self.compact_if_needed(session);
 
         // Immediate post-turn child-like knowledge extraction (inferred_pending).
         let learned_fact_ids = learning::observe_turn(self.store, user_input);
+        let route_hint = providers::recommend_route(user_input);
 
         Ok(AgentTurnOutput {
             conversation_id: session.conversation_id,
@@ -527,6 +731,8 @@ impl<'a> EvaAgent<'a> {
             tool_trace,
             learned_fact_ids,
             compacted,
+            route_hint,
+            pending_actions,
             reasoning_preview: last_reasoning,
             finish_reason: last_finish_reason,
             total_prompt_tokens,
@@ -685,11 +891,16 @@ impl<'a> EvaAgent<'a> {
                 let skills_list = self.store.list_skills().unwrap_or_default();
                 let last_session = self.store.latest_work_session().ok().flatten();
                 let knowledge = rag::search_knowledge(self.store, query, 4).unwrap_or_default();
+                let consultations = self
+                    .store
+                    .search_consultations(query, 3)
+                    .unwrap_or_default();
                 let payload = json!({
                     "memories": memories,
                     "past_conversations": past_messages,
                     "world_facts": world_facts,
                     "knowledge": knowledge,
+                    "consultations": consultations,
                     "projects": projects,
                     "protected_apps": protected,
                     "skills": skills_list,
@@ -718,10 +929,23 @@ impl<'a> EvaAgent<'a> {
                     }
                 } else {
                     match self.store.upsert_memory(kind, key, value, "assistant_tool") {
-                        Ok(id) => (
-                            "ALLOWED_MEMORY_WRITE",
-                            json!({"saved": true, "id": id, "kind": kind, "key": key, "value": value}).to_string(),
-                        ),
+                        Ok(id) => {
+                            if kind == "fact" || kind == "preference" {
+                                let _ = self.store.upsert_world_fact(
+                                    "owner",
+                                    kind,
+                                    key,
+                                    value,
+                                    "assistant_tool",
+                                    1.0,
+                                    "verified_user",
+                                );
+                            }
+                            (
+                                "ALLOWED_MEMORY_WRITE",
+                                json!({"saved": true, "id": id, "kind": kind, "key": key, "value": value}).to_string(),
+                            )
+                        }
                         Err(e) => ("ERROR", json!({"error": e.to_string()}).to_string()),
                     }
                 }
@@ -798,6 +1022,63 @@ impl<'a> EvaAgent<'a> {
                     Ok(report) => (
                         "ALLOWED_CONFIRMED_ACTION",
                         serde_json::to_string(&report).unwrap_or_default(),
+                    ),
+                    Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
+                }
+            }
+            "web_research" => {
+                let mode = args["mode"].as_str().unwrap_or("search");
+                let target = args["query_or_url"].as_str().unwrap_or("").trim();
+                let save_rag = args["save_to_rag"].as_bool().unwrap_or(true);
+                let mut rag_store = BrainStore::open(&self.config.db_path).ok();
+                if mode == "scrape" {
+                    match research::scrape_webpage(
+                        self.config,
+                        rag_store.as_mut(),
+                        target,
+                        false,
+                        save_rag,
+                        confirm,
+                    ) {
+                        Ok(rep) => (
+                            "ALLOWED_CONFIRMED_ACTION",
+                            serde_json::to_string(&rep).unwrap_or_default(),
+                        ),
+                        Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
+                    }
+                } else {
+                    match rag_store.as_mut() {
+                        Some(st) => match research::search_official_docs(
+                            self.config,
+                            st,
+                            target,
+                            "auto",
+                            save_rag,
+                            confirm,
+                        ) {
+                            Ok(rep) => (
+                                "ALLOWED_CONFIRMED_ACTION",
+                                serde_json::to_string(&rep).unwrap_or_default(),
+                            ),
+                            Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
+                        },
+                        None => ("ERROR", json!({"error": "Database unavailable for research save"}).to_string()),
+                    }
+                }
+            }
+            "organize_files" => {
+                let dir_str = args["dir"].as_str().unwrap_or("").trim();
+                let reason = args["reason"].as_str().unwrap_or("user folder organization");
+                match organizer::organize_folder(
+                    self.config,
+                    self.store,
+                    Path::new(dir_str),
+                    reason,
+                    confirm,
+                ) {
+                    Ok(rep) => (
+                        "ALLOWED_CONFIRMED_ACTION",
+                        serde_json::to_string(&rep).unwrap_or_default(),
                     ),
                     Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
                 }
@@ -1030,5 +1311,53 @@ mod tests {
         assert_eq!(store.brain_stats().unwrap().messages, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_memory_mirrors_to_world_facts_and_approved_tool_runs() {
+        let store = BrainStore::open_in_memory().unwrap();
+        let cfg = EvaConfig::default();
+        let agent = EvaAgent::new(&cfg, &store);
+
+        let (dec, _) = agent.execute_approved_tool(
+            "remember my name",
+            "save_memory",
+            r#"{"kind":"fact","key":"name","value":"Hasitha"}"#,
+        );
+        assert_eq!(dec, "ALLOWED_MEMORY_WRITE");
+        let facts = store.list_world_facts(true).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].object_value, "Hasitha");
+
+        // Approved tool check enforces hard-protected service guards cleanly
+        let (dec2, _) = agent.execute_approved_tool(
+            "stop defender",
+            "manage_app",
+            r#"{"action":"stop_service","target":"WinDefend"}"#,
+        );
+        assert_eq!(dec2, "BLOCKED_PROTECTED_SERVICE");
+
+        // Persistent SQLite pending action resolves cleanly
+        let conv = store.get_or_create_active_conversation().unwrap();
+        store
+            .save_pending_action(
+                "act-test-1",
+                conv.id,
+                "deny launch notepad",
+                "manage_app",
+                r#"{"action":"launch","target":"notepad"}"#,
+                2,
+                "launch_application",
+                "Windows Notepad",
+                "Executable: notepad.exe",
+            )
+            .unwrap();
+        assert_eq!(store.list_pending_actions(Some(conv.id)).unwrap().len(), 1);
+        let resolved = resolve_pending_action(&cfg, &store, "act-test-1", false)
+            .unwrap()
+            .unwrap();
+        assert!(!resolved.0);
+        assert_eq!(resolved.1, "DENIED_BY_USER");
+        assert!(store.list_pending_actions(Some(conv.id)).unwrap().is_empty());
     }
 }

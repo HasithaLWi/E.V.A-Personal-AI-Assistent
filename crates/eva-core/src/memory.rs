@@ -279,6 +279,33 @@ pub struct TrainingExampleRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingActionRecord {
+    pub proposal_id: String,
+    pub conversation_id: i64,
+    pub user_prompt: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub level: i64,
+    pub action: String,
+    pub target: String,
+    pub details: String,
+    pub status: String,
+    pub outcome_message: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileMoveRecord {
+    pub id: i64,
+    pub batch_id: String,
+    pub reason: String,
+    pub source_path: String,
+    pub dest_path: String,
+    pub status: String,
+    pub created_at: String,
+}
+
 fn normalize_app_token(s: &str) -> String {
     let lower = s.trim().to_lowercase();
     let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
@@ -647,6 +674,36 @@ impl BrainStore {
                 notes TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pending_actions (
+                proposal_id TEXT PRIMARY KEY,
+                conversation_id INTEGER NOT NULL,
+                user_prompt TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                arguments_json TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                details TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                outcome_message TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS file_moves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                dest_path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'moved',
+                created_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO world_facts (category, subject, predicate, object_value, source, confidence, approval_status, created_at, updated_at)
+            SELECT 'owner', kind, key, value, source, 1.0, 'verified_user', created_at, updated_at
+            FROM memories
+            WHERE kind IN ('fact', 'preference');
             "#,
         )?;
 
@@ -1820,6 +1877,73 @@ impl BrainStore {
         Ok(rows)
     }
 
+    pub fn get_consultation(&self, id: i64) -> Result<Option<ConsultationRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, problem, provider_profile, redacted_question, external_advice, local_evaluation, outcome, created_at FROM consultations WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(ConsultationRecord {
+                        id: r.get(0)?,
+                        problem: r.get(1)?,
+                        provider_profile: r.get(2)?,
+                        redacted_question: r.get(3)?,
+                        external_advice: r.get(4)?,
+                        local_evaluation: r.get(5)?,
+                        outcome: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn update_consultation_evaluation(
+        &self,
+        id: i64,
+        local_evaluation: &str,
+        outcome: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE consultations SET local_evaluation = ?1, outcome = ?2 WHERE id = ?3",
+            params![local_evaluation, outcome, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn search_consultations(&self, query: &str, limit: usize) -> Result<Vec<ConsultationRecord>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.recent_consultations(limit);
+        }
+        let pattern = format!("%{}%", q);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, problem, provider_profile, redacted_question, external_advice, local_evaluation, outcome, created_at
+            FROM consultations
+            WHERE problem LIKE ?1 OR redacted_question LIKE ?1 OR external_advice LIKE ?1 OR local_evaluation LIKE ?1
+            ORDER BY id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], |r| {
+                Ok(ConsultationRecord {
+                    id: r.get(0)?,
+                    problem: r.get(1)?,
+                    provider_profile: r.get(2)?,
+                    redacted_question: r.get(3)?,
+                    external_advice: r.get(4)?,
+                    local_evaluation: r.get(5)?,
+                    outcome: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     // --- Training Export & Model Version Registry (Phase 5) ---
 
     pub fn list_approved_training_examples(&self) -> Result<Vec<TrainingExampleRecord>> {
@@ -1851,6 +1975,230 @@ impl BrainStore {
             )?;
         }
         Ok(())
+    }
+
+    pub fn list_all_training_examples(&self, limit: usize) -> Result<Vec<TrainingExampleRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, instruction, context_json, expected_json, source, approved, exported, created_at FROM training_examples ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(TrainingExampleRecord {
+                    id: r.get(0)?,
+                    instruction: r.get(1)?,
+                    context_json: r.get(2)?,
+                    expected_json: r.get(3)?,
+                    source: r.get(4)?,
+                    approved: r.get::<_, i64>(5)? != 0,
+                    exported: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_training_example_approved(&self, id: i64, approved: bool) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE training_examples SET approved = ?1 WHERE id = ?2",
+            params![if approved { 1 } else { 0 }, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // --- Pending UI Action Proposals (Phase 6) ---
+
+    pub fn save_pending_action(
+        &self,
+        proposal_id: &str,
+        conversation_id: i64,
+        user_prompt: &str,
+        tool_name: &str,
+        arguments_json: &str,
+        level: i64,
+        action: &str,
+        target: &str,
+        details: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            r#"
+            INSERT INTO pending_actions (proposal_id, conversation_id, user_prompt, tool_name, arguments_json, level, action, target, details, status, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)
+            ON CONFLICT(proposal_id) DO NOTHING
+            "#,
+            params![
+                proposal_id,
+                conversation_id,
+                user_prompt,
+                tool_name,
+                arguments_json,
+                level,
+                action,
+                target,
+                details,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_actions(&self, conv_id: Option<i64>) -> Result<Vec<PendingActionRecord>> {
+        let sql = if conv_id.is_some() {
+            "SELECT proposal_id, conversation_id, user_prompt, tool_name, arguments_json, level, action, target, details, status, outcome_message, created_at FROM pending_actions WHERE status = 'pending' AND conversation_id = ?1 ORDER BY created_at DESC"
+        } else {
+            "SELECT proposal_id, conversation_id, user_prompt, tool_name, arguments_json, level, action, target, details, status, outcome_message, created_at FROM pending_actions WHERE status = 'pending' ORDER BY created_at DESC LIMIT 20"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PendingActionRecord> {
+            Ok(PendingActionRecord {
+                proposal_id: r.get(0)?,
+                conversation_id: r.get(1)?,
+                user_prompt: r.get(2)?,
+                tool_name: r.get(3)?,
+                arguments_json: r.get(4)?,
+                level: r.get(5)?,
+                action: r.get(6)?,
+                target: r.get(7)?,
+                details: r.get(8)?,
+                status: r.get(9)?,
+                outcome_message: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        };
+        let rows = if let Some(cid) = conv_id {
+            stmt.query_map(params![cid], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn resolve_pending_action_record(
+        &self,
+        proposal_id: &str,
+        new_status: &str,
+        outcome_message: &str,
+    ) -> Result<Option<PendingActionRecord>> {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT proposal_id, conversation_id, user_prompt, tool_name, arguments_json, level, action, target, details, status, outcome_message, created_at FROM pending_actions WHERE proposal_id = ?1 AND status = 'pending'",
+                params![proposal_id],
+                |r| {
+                    Ok(PendingActionRecord {
+                        proposal_id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        user_prompt: r.get(2)?,
+                        tool_name: r.get(3)?,
+                        arguments_json: r.get(4)?,
+                        level: r.get(5)?,
+                        action: r.get(6)?,
+                        target: r.get(7)?,
+                        details: r.get(8)?,
+                        status: r.get(9)?,
+                        outcome_message: r.get(10)?,
+                        created_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(rec) = existing else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE pending_actions SET status = ?1, outcome_message = ?2 WHERE proposal_id = ?3",
+            params![new_status, outcome_message, proposal_id],
+        )?;
+        Ok(Some(rec))
+    }
+
+    // --- Reversible File Organizer Moves (Phase 7) ---
+
+    pub fn record_file_move(
+        &self,
+        batch_id: &str,
+        reason: &str,
+        source_path: &str,
+        dest_path: &str,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO file_moves (batch_id, reason, source_path, dest_path, status, created_at) VALUES (?1, ?2, ?3, ?4, 'moved', ?5)",
+            params![batch_id, reason, source_path, dest_path, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_file_moves_by_batch(&self, batch_id: &str) -> Result<Vec<FileMoveRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, batch_id, reason, source_path, dest_path, status, created_at FROM file_moves WHERE batch_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![batch_id], |r| {
+                Ok(FileMoveRecord {
+                    id: r.get(0)?,
+                    batch_id: r.get(1)?,
+                    reason: r.get(2)?,
+                    source_path: r.get(3)?,
+                    dest_path: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_recent_file_moves(&self, limit: usize) -> Result<Vec<FileMoveRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, batch_id, reason, source_path, dest_path, status, created_at FROM file_moves ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(FileMoveRecord {
+                    id: r.get(0)?,
+                    batch_id: r.get(1)?,
+                    reason: r.get(2)?,
+                    source_path: r.get(3)?,
+                    dest_path: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_file_move_undone(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_moves SET status = 'undone' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_conversation(&self, id: i64, new_title: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let n = self.conn.execute(
+            "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_title.trim(), now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn activate_conversation(&self, id: i64) -> Result<bool> {
+        let exists = self.get_conversation(id)?.is_some();
+        if !exists {
+            return Ok(false);
+        }
+        self.conn
+            .execute("UPDATE conversations SET active = 0 WHERE active = 1", [])?;
+        self.conn
+            .execute("UPDATE conversations SET active = 1 WHERE id = ?1", params![id])?;
+        Ok(true)
     }
 
     pub fn register_model_version(

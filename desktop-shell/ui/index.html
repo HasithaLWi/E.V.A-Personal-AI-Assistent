@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>E.V.A. — Centralized Studio</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="orb-dot"></div>
+      <span>E.V.A. Studio</span>
+      <span class="mono" id="topMeta">Initializing...</span>
+    </div>
+    <div class="top-actions">
+      <span id="brainPill" class="badge warn">Brain: Checking...</span>
+      <button class="sm" id="btnStartVulkan" onclick="startBrain('vulkan')">Vulkan</button>
+      <button class="sm" id="btnStartCpu" onclick="startBrain('cpu')">CPU</button>
+      <button class="sm" id="btnStopBrain" onclick="stopBrain()">Stop Brain</button>
+      <span id="stopPill" class="badge ok">Authority: Normal</span>
+      <button class="sm danger" id="btnGlobalStop" onclick="toggleStop()">Global Stop</button>
+      <button class="sm primary tauri-only" onclick="minimizeToOrb()" title="Alt+Shift+Space">Float Orb</button>
+      <button class="sm tauri-only" onclick="captureScreenNow()" title="Alt+Shift+S">Capture</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <nav class="sidebar">
+      <button class="nav-btn active" onclick="switchTab('chat', this)">💬 Chat Workspace</button>
+      <button class="nav-btn" onclick="switchTab('vault', this)">🗂️ D:\ Vault &amp; Files</button>
+      <button class="nav-btn" onclick="switchTab('guardian', this)">🛡️ System &amp; Windows</button>
+      <button class="nav-btn" onclick="switchTab('brain', this)">🧠 Brain &amp; World</button>
+      <button class="nav-btn" onclick="switchTab('code', this)">💻 Projects &amp; Code</button>
+      <button class="nav-btn" onclick="switchTab('skills', this)">⚙️ Skills &amp; Co-Work</button>
+      <button class="nav-btn" onclick="switchTab('cloud', this)">🌐 Web &amp; Cloud AI</button>
+      <button class="nav-btn" onclick="switchTab('train', this)">🚀 LoRA, Voice &amp; Data</button>
+    </nav>
+
+    <main class="main">
+      <!-- TAB 1: CHAT -->
+      <section id="tab-chat" class="tab-pane active">
+        <aside class="conv-drawer">
+          <button class="primary" onclick="newChat()">+ New Chat</button>
+          <div class="conv-list" id="convList"></div>
+        </aside>
+        <div class="chat-main">
+          <div class="chat-messages" id="chatMessages"></div>
+          <div class="composer">
+            <div class="composer-opts">
+              <label><input type="checkbox" id="chkThink" /> Think mode</label>
+              <label class="tauri-only"><input type="checkbox" id="chkWinCtx" /> Attach Active Window</label>
+              <label><input type="checkbox" id="chkClipCtx" /> Attach Clipboard</label>
+              <label><input type="checkbox" id="chkAutoSpeak" /> Speak Reply</label>
+              <div class="chips">
+                <span class="chip" onclick="quickPrompt('Check C drive free space')">C: Space</span>
+                <span class="chip" onclick="quickPrompt('What is using my RAM right now?')">Top RAM</span>
+                <span class="chip" onclick="quickPrompt('What was I working on last time?')">Last Session</span>
+                <span class="chip" onclick="quickPrompt('Run my system health check workflow')">Health Check</span>
+              </div>
+            </div>
+            <div class="composer-row">
+              <textarea id="chatInput" rows="1" placeholder="Ask E.V.A. anything... (Enter to send, Shift+Enter for newline)" onkeydown="onChatKey(event)"></textarea>
+              <button class="tauri-only" id="btnMic" onclick="micListen()" title="Record 5s audio via Whisper STT">🎤 5s</button>
+              <button class="primary" id="btnSend" onclick="sendChat()">Send</button>
+            </div>
+            <div class="mono" id="chatStatus">Ready.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: D:\PERSONALAI VAULT & FILES -->
+      <section id="tab-vault" class="tab-pane">
+        <div class="card">
+          <h3>D:\PersonalAI Vault Browser <span class="toolbar"><button class="sm" onclick="browseVault('')">Root</button><button class="sm danger" onclick="cleanCacheTemp()">Clean Cache\temp</button></span></h3>
+          <div class="toolbar">
+            <span class="mono" id="vaultBreadcrumb">D:\PersonalAI</span>
+            <button class="sm" onclick="browseVault('Models')">Models</button>
+            <button class="sm" onclick="browseVault('Knowledge')">Knowledge</button>
+            <button class="sm" onclick="browseVault('Skills')">Skills</button>
+            <button class="sm" onclick="browseVault('Backups\\Quarantine')">Quarantine</button>
+            <button class="sm" onclick="browseVault('Logs')">Logs</button>
+          </div>
+          <div class="list" id="vaultList"></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Temp Bloat &amp; Duplicates</h3>
+            <div class="toolbar">
+              <button class="sm primary" onclick="scanTemp()">Scan Temp</button>
+              <input type="text" id="dupePath" placeholder="Folder path for duplicates (e.g. D:\Downloads)" style="flex:1" />
+              <button class="sm" onclick="scanDupes()">Find Dupes</button>
+            </div>
+            <div class="list" id="storageResults"></div>
+          </div>
+          <div class="card">
+            <h3>Safe File Organizer &amp; Quarantine Undo</h3>
+            <div class="toolbar">
+              <input type="text" id="orgDir" placeholder="Folder to sort (e.g. D:\Downloads)" style="flex:1" />
+              <button class="sm ok" onclick="organizeFolder()">Organize</button>
+            </div>
+            <div class="list" id="quarantineList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SYSTEM & WINDOWS (FLOATDECK) -->
+      <section id="tab-guardian" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Drives &amp; RAM <button class="sm" onclick="refreshStatus()">Refresh</button></h3>
+            <div class="list" id="driveList"></div>
+          </div>
+          <div class="card">
+            <h3>Curated Watchdog Alerts <button class="sm primary" onclick="runWatchdog()">Run Now</button></h3>
+            <div class="list" id="watchdogList"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Running Processes (Top RAM)</h3>
+            <div class="list" id="procList"></div>
+          </div>
+          <div class="card tauri-only">
+            <h3>Open Desktop Windows (FloatDeck) <button class="sm" onclick="resetWindows()">Reset Pins</button></h3>
+            <div class="list" id="winList"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Installed Apps Discovery <button class="sm primary" onclick="discoverApps()">Scan Start Menu</button></h3>
+            <div class="list" id="discoveredApps"></div>
+          </div>
+          <div class="card">
+            <h3>Allowlisted Apps &amp; USB Devices</h3>
+            <div class="list" id="allowedAndDevices"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: BRAIN, WORLD MODEL & KNOWLEDGE RAG -->
+      <section id="tab-brain" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Personal World Model <button class="sm danger" onclick="runBrainGc()">Run Brain GC</button></h3>
+            <div class="toolbar">
+              <input type="text" id="wfCat" placeholder="owner/project" style="width:95px" value="owner" />
+              <input type="text" id="wfSub" placeholder="subject" style="width:100px" />
+              <input type="text" id="wfPred" placeholder="predicate" style="width:100px" />
+              <input type="text" id="wfVal" placeholder="value" style="flex:1" />
+              <button class="sm ok" onclick="addWorldFact()">Add</button>
+            </div>
+            <div class="list" id="worldList"></div>
+          </div>
+          <div class="card">
+            <h3>Knowledge RAG (D:\PersonalAI\Brain\Knowledge)</h3>
+            <div class="toolbar">
+              <input type="text" id="noteName" placeholder="note-name.md" style="width:150px" />
+              <input type="text" id="noteBody" placeholder="Technical note or guide text..." style="flex:1" />
+              <button class="sm primary" onclick="saveKnowledgeNote()">Save &amp; Index</button>
+            </div>
+            <div class="toolbar">
+              <input type="text" id="ragQuery" placeholder="Search indexed knowledge..." style="flex:1" />
+              <button class="sm" onclick="searchRag()">Search</button>
+            </div>
+            <div class="list" id="ragList"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Stored Memories</h3>
+          <div class="list" id="memoryList"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PROJECTS & CODING BUDDY -->
+      <section id="tab-code" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Registered Projects</h3>
+            <div class="toolbar">
+              <input type="text" id="projName" placeholder="Name (e.g. ETec)" style="width:120px" />
+              <input type="text" id="projPath" placeholder="Path (e.g. E:\E.V.A)" style="flex:1" />
+              <input type="text" id="projLang" placeholder="Lang" style="width:80px" />
+              <button class="sm ok" onclick="addProject()">Add</button>
+            </div>
+            <div class="list" id="projList"></div>
+          </div>
+          <div class="card">
+            <h3>Work Sessions ("What Was I Doing?")</h3>
+            <div class="list" id="sessionList"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Git Diff &amp; Allowlisted Test Runner</h3>
+          <div class="toolbar">
+            <input type="text" id="codeTarget" placeholder="Repo/Project path (e.g. e:\E.V.A)" style="flex:1" value="e:\E.V.A" />
+            <button class="sm" onclick="loadGitDiff()">View Git Diff</button>
+            <button class="sm primary" onclick="runTests()">Run Tests</button>
+          </div>
+          <pre class="mono" id="codeOutput" style="max-height:240px;overflow:auto;background:#070a10;padding:10px;border-radius:8px;white-space:pre-wrap;"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 6: SKILLS & FLOATDECK TOOLS -->
+      <section id="tab-skills" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Skills &amp; Work Modes (D:\PersonalAI\Brain\Skills)</h3>
+            <div class="list" id="skillList"></div>
+            <pre class="mono" id="skillOutput" style="max-height:180px;overflow:auto;margin-top:8px;"></pre>
+          </div>
+          <div class="card tauri-only">
+            <h3>FloatDeck Companion Micro-Windows &amp; Captures</h3>
+            <div class="toolbar">
+              <button class="sm primary" onclick="openCompanion('scratchpad')">Scratchpad</button>
+              <button class="sm primary" onclick="openCompanion('timer')">Focus Timer</button>
+              <button class="sm" onclick="openCompanion('devdocs')">DevDocs</button>
+              <button class="sm" onclick="openCompanion('chatgpt')">ChatGPT Window</button>
+              <button class="sm" onclick="openCompanion('gemini')">Gemini Window</button>
+            </div>
+            <div id="capturePreviewBox" class="mono">Use Alt+Shift+S (or Capture) to grab any window and pin as Sticky Note.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: WEB SCRAPER & CLOUD AI -->
+      <section id="tab-cloud" class="tab-pane">
+        <div class="card">
+          <h3>Public Web Scraper &amp; Docs Extractor (SSRF &amp; robots.txt Safe)</h3>
+          <div class="toolbar">
+            <input type="text" id="scrapeUrl" placeholder="https://docs.rs/tauri/latest" style="flex:1" />
+            <label class="mono"><input type="checkbox" id="chkHeadless" /> Headless Edge</label>
+            <label class="mono"><input type="checkbox" id="chkScrapeRag" checked /> Save to RAG</label>
+            <button class="sm primary" onclick="scrapeUrl()">Scrape Page</button>
+          </div>
+          <pre class="mono" id="scrapeOutput" style="max-height:200px;overflow:auto;background:#070a10;padding:10px;border-radius:8px;white-space:pre-wrap;"></pre>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Cloud Provider Profiles (Keys stored in Windows Credential Manager)</h3>
+            <div class="toolbar">
+              <input type="text" id="pvId" placeholder="id (gemini_free)" style="width:110px" />
+              <select id="pvKind"><option value="gemini">gemini</option><option value="openai">openai</option><option value="anthropic">anthropic</option><option value="openai_compat">openai_compat</option></select>
+              <input type="text" id="pvModel" placeholder="model" style="width:130px" />
+              <input type="text" id="pvUrl" placeholder="base URL" style="flex:1" />
+              <button class="sm ok" onclick="addProvider()">Save Profile</button>
+            </div>
+            <div class="toolbar">
+              <input type="text" id="keyProfId" placeholder="profile id" style="width:130px" />
+              <input type="password" id="keySecret" placeholder="API key (stored encrypted in Credential Manager)" style="flex:1" />
+              <button class="sm primary" onclick="saveCredKey()">Store Key</button>
+            </div>
+            <div class="list" id="providerList"></div>
+          </div>
+          <div class="card">
+            <h3>Ask Cloud Expert &amp; Consultation History</h3>
+            <div class="toolbar">
+              <input type="text" id="cProf" placeholder="profile id" style="width:110px" />
+              <input type="text" id="cProb" placeholder="problem topic" style="width:130px" />
+              <input type="text" id="cPrompt" placeholder="Question (secrets auto-redacted)..." style="flex:1" />
+              <button class="sm primary" onclick="askCloud()">Consult</button>
+            </div>
+            <div class="list" id="consultList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 8: TRAINING, LORA & VOICE -->
+      <section id="tab-train" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Curated Training Examples <button class="sm primary" onclick="exportDataset()">Export QLoRA JSONL</button></h3>
+            <div class="list" id="trainList"></div>
+          </div>
+          <div class="card">
+            <h3>LoRA Adapter Versions &amp; Local Voice</h3>
+            <div class="toolbar">
+              <input type="text" id="mVer" placeholder="v1.0" style="width:70px" />
+              <input type="text" id="mPath" placeholder="D:\PersonalAI\Models\Adapters\eva-lora.gguf" style="flex:1" />
+              <input type="number" id="mScore" placeholder="0.90" step="0.01" style="width:70px" value="0.90" />
+              <button class="sm ok" onclick="registerModel()">Register &amp; Activate</button>
+            </div>
+            <div class="list" id="modelList"></div>
+            <div style="margin-top:12px" class="mono" id="voiceStatusBox"></div>
+            <div class="toolbar" style="margin-top:8px">
+              <input type="text" id="ttsText" placeholder="Test Piper TTS phrase..." style="flex:1" />
+              <button class="sm tauri-only" onclick="speakTest()">Speak</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

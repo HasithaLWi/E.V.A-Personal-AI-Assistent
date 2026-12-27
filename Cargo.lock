@@ -302,6 +302,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "native-tls",
  "rusqlite",
  "serde",
  "serde_json",

@@ -1,6 +1,7 @@
+use crate::authority::is_forbidden_executable;
 use crate::memory::{is_protected_match, ProtectedApp};
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -84,6 +85,20 @@ pub struct SystemSnapshot {
     pub drives: Vec<DriveInfo>,
     pub top_memory_processes: Vec<ProcessSummary>,
     pub temp_summary: TempScanReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredApp {
+    pub alias: String,
+    pub name: String,
+    pub executable: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectedDevice {
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
 }
 
 fn bytes_to_gb(bytes: u64) -> f64 {
@@ -513,6 +528,151 @@ pub fn collect_system_snapshot(protected: &[ProtectedApp]) -> Result<SystemSnaps
         top_memory_processes,
         temp_summary,
     })
+}
+
+fn sanitize_alias(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 28 {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Discovers installed desktop apps from Windows Start Menu `.lnk` shortcuts (read-only),
+/// excluding shells, uninstallers, and non-executable helpers.
+pub fn discover_installed_apps() -> Result<Vec<DiscoveredApp>> {
+    let ps = r#"
+$sh = New-Object -ComObject WScript.Shell
+$roots = @(
+  "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
+  "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+)
+$out = @()
+foreach ($r in $roots) {
+  if (Test-Path $r) {
+    Get-ChildItem -Path $r -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        $sc = $sh.CreateShortcut($_.FullName)
+        $t = $sc.TargetPath
+        if ($t -and $t.ToLower().EndsWith('.exe') -and (Test-Path $t)) {
+          $out += [PSCustomObject]@{ name = $_.BaseName; executable = $t }
+        }
+      } catch {}
+    }
+  }
+}
+$out | ConvertTo-Json -Compress
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .output()?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[derive(Deserialize)]
+    struct RawShortcut {
+        name: String,
+        executable: String,
+    }
+    let parsed: Vec<RawShortcut> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_default()
+    } else if let Ok(one) = serde_json::from_str::<RawShortcut>(trimmed) {
+        vec![one]
+    } else {
+        Vec::new()
+    };
+
+    let mut seen_exe = BTreeSet::new();
+    let mut apps = Vec::new();
+    for item in parsed {
+        let lower_name = item.name.to_lowercase();
+        if lower_name.contains("uninstall")
+            || lower_name.contains("remove ")
+            || is_forbidden_executable(&item.executable)
+        {
+            continue;
+        }
+        let exe_key = item.executable.to_lowercase();
+        if !seen_exe.insert(exe_key) {
+            continue;
+        }
+        let alias = sanitize_alias(&item.name);
+        if alias.is_empty() {
+            continue;
+        }
+        apps.push(DiscoveredApp {
+            alias,
+            name: item.name,
+            executable: item.executable,
+        });
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(apps)
+}
+
+/// Read-only inspection of removable USB drives and connected portable/MTP devices (e.g. phones).
+pub fn list_connected_devices() -> Vec<ConnectedDevice> {
+    let mut out = Vec::new();
+    let disks = Disks::new_with_refreshed_list();
+    for d in disks.list() {
+        if d.is_removable() {
+            out.push(ConnectedDevice {
+                kind: "Removable Drive".into(),
+                name: d.mount_point().to_string_lossy().to_string(),
+                detail: format!(
+                    "{} ({:.2} GB free / {:.2} GB)",
+                    d.name().to_string_lossy(),
+                    bytes_to_gb(d.available_space()),
+                    bytes_to_gb(d.total_space())
+                ),
+            });
+        }
+    }
+
+    let ps = "Get-CimInstance Win32_PnPEntity -Filter \"Status='OK' AND (PNPClass='WPD' OR PNPClass='USBDevice')\" -ErrorAction SilentlyContinue | Select-Object -First 12 Name, Manufacturer | ConvertTo-Json -Compress";
+    if let Ok(output) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .output()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Pnp {
+            name: Option<String>,
+            manufacturer: Option<String>,
+        }
+        let items: Vec<Pnp> = if trimmed.starts_with('[') {
+            serde_json::from_str(trimmed).unwrap_or_default()
+        } else if trimmed.starts_with('{') {
+            serde_json::from_str::<Pnp>(trimmed).map(|x| vec![x]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for p in items {
+            if let Some(name) = p.name {
+                let lower = name.to_lowercase();
+                if lower.contains("root hub") || lower.contains("host controller") {
+                    continue;
+                }
+                out.push(ConnectedDevice {
+                    kind: "USB / MTP Device".into(),
+                    name,
+                    detail: p.manufacturer.unwrap_or_else(|| "Connected".into()),
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

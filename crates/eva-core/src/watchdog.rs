@@ -369,14 +369,36 @@ pub fn run_watchdog_tick_with_notify(
             append_watchdog_log(cfg, &json!({"ts": curr.captured_at, "severity": "info", "category": "updater", "summary": summary, "removed": diff.removed_updaters}));
         }
         if !diff.started_services.is_empty() || !diff.stopped_services.is_empty() {
-            let summary = format!(
-                "Services changed (+{} started / -{} stopped)",
-                diff.started_services.len(),
-                diff.stopped_services.len()
-            );
-            let details = json!({"started": diff.started_services, "stopped": diff.stopped_services}).to_string();
-            let _ = store.log_watchdog_event("info", "service", &summary, &details);
-            append_watchdog_log(cfg, &json!({"ts": curr.captured_at, "severity": "info", "category": "service", "summary": summary}));
+            let allowed_svcs: BTreeSet<String> = store
+                .list_allowed_services()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.service_name.to_lowercase())
+                .collect();
+            let dev_started: Vec<String> = diff
+                .started_services
+                .iter()
+                .filter(|s| allowed_svcs.contains(&s.to_lowercase()))
+                .cloned()
+                .collect();
+            let dev_stopped: Vec<String> = diff
+                .stopped_services
+                .iter()
+                .filter(|s| allowed_svcs.contains(&s.to_lowercase()))
+                .cloned()
+                .collect();
+            // Ignore routine transient Windows background services so Watchdog stays high-signal.
+            if !dev_started.is_empty() || !dev_stopped.is_empty() {
+                let summary = format!(
+                    "Tracked dev services changed (+{} started / -{} stopped): {}",
+                    dev_started.len(),
+                    dev_stopped.len(),
+                    [dev_started.clone(), dev_stopped.clone()].concat().join(", ")
+                );
+                let details = json!({"started": dev_started, "stopped": dev_stopped}).to_string();
+                let _ = store.log_watchdog_event("info", "service", &summary, &details);
+                append_watchdog_log(cfg, &json!({"ts": curr.captured_at, "severity": "info", "category": "service", "summary": summary}));
+            }
         }
         if diff.c_free_delta_gb <= -0.5 {
             let summary = format!(
@@ -589,7 +611,16 @@ pub fn record_auto_work_sessions(cfg: &EvaConfig, store: &BrainStore) -> Result<
         let duplicate = existing
             .iter()
             .find(|s| s.project_name.as_deref() == Some(a.project_name.as_str()))
-            .map(|prev| prev.summary == summary)
+            .map(|prev| {
+                if let Some(ref raw) = prev.snapshot_json {
+                    if let Ok(prev_act) = serde_json::from_str::<ProjectActivity>(raw) {
+                        return prev_act.recent_files == a.recent_files
+                            && prev_act.git_changes == a.git_changes
+                            && prev_act.latest_backups == a.latest_backups;
+                    }
+                }
+                prev.summary == summary
+            })
             .unwrap_or(false);
         if duplicate {
             continue;

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>E.V.A. Scratchpad</title>
+  <style>
+    body { margin: 0; background: #0b101b; color: #e6edf7; font-family: "Segoe UI", sans-serif; display: flex; flex-direction: column; height: 100vh; }
+    .head { padding: 8px 12px; background: #121a29; border-bottom: 1px solid #233048; display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; }
+    textarea { flex: 1; background: #090d14; color: #e6edf7; border: none; padding: 12px; font-family: Consolas, monospace; font-size: 13px; resize: none; }
+    textarea:focus { outline: none; }
+  </style>
+</head>
+<body>
+  <div class="head"><span>Quick Scratchpad (Auto-saved locally)</span><button onclick="saveToRag()">Save to RAG</button></div>
+  <textarea id="pad" placeholder="Write quick notes, commands, or error logs..."></textarea>
+  <script>
+    const pad = document.getElementById("pad");
+    pad.value = localStorage.getItem("eva_scratchpad") || "";
+    pad.addEventListener("input", () => localStorage.setItem("eva_scratchpad", pad.value));
+    async function saveToRag() {
+      if (!pad.value.trim()) return;
+      await window.__TAURI__.core.invoke("save_knowledge_note", { filename: "scratchpad.md", content: pad.value });
+      alert("Saved to D:\\PersonalAI\\Brain\\Knowledge\\scratchpad.md and indexed!");
+    }
+  </script>
+</body>
+</html>

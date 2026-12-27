@@ -3,3 +3,7 @@
 *.db
 *.db-shm
 *.db-wal
+installer/src-tauri/payload/*.zip
+desktop-shell/src-tauri/gen/schemas/
+installer/src-tauri/gen/schemas/
+release-assets/

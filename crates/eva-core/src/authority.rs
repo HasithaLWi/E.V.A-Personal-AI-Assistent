@@ -176,6 +176,23 @@ pub fn register_allowed_service(
     Ok(())
 }
 
+fn levenshtein(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let mut dp: Vec<usize> = (0..=bv.len()).collect();
+    for (i, ca) in av.iter().enumerate() {
+        let mut prev = dp[0];
+        dp[0] = i + 1;
+        for (j, cb) in bv.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let old = dp[j + 1];
+            dp[j + 1] = (dp[j + 1] + 1).min(dp[j] + 1).min(prev + cost);
+            prev = old;
+        }
+    }
+    dp[bv.len()]
+}
+
 pub fn resolve_allowed_app(store: &BrainStore, query: &str) -> Result<Option<AllowedApp>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -190,17 +207,61 @@ pub fn resolve_allowed_app(store: &BrainStore, query: &str) -> Result<Option<All
     let found = apps.into_iter().find(|app| {
         let alias = app.alias.to_lowercase();
         let desc = app.description.to_lowercase();
-        let exe = app.executable.to_lowercase();
+        let exe_fname = Path::new(&app.executable)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&app.executable)
+            .to_lowercase();
+        let exe_stem = Path::new(&app.executable)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         let alias_norm: String = alias.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let desc_norm: String = desc.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let desc_words_match = desc
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| !w.is_empty() && w == needle);
 
         alias == needle
             || alias_norm == needle_norm
-            || desc.contains(&needle)
-            || desc_norm.contains(&needle_norm)
-            || exe.contains(&needle)
+            || desc == needle
+            || desc_norm == needle_norm
+            || desc_words_match
+            || exe_fname == needle
+            || exe_stem == needle
     });
     Ok(found)
+}
+
+pub fn suggest_allowed_app(store: &BrainStore, query: &str) -> Result<Option<AllowedApp>> {
+    let needle = query.trim().to_lowercase();
+    if needle.len() < 2 {
+        return Ok(None);
+    }
+    let apps = store.list_allowed_apps()?;
+    let mut best: Option<(usize, AllowedApp)> = None;
+    for app in apps {
+        let alias = app.alias.to_lowercase();
+        let dist = levenshtein(&needle, &alias);
+        let word_dist = app
+            .description
+            .to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| levenshtein(&needle, w))
+            .min()
+            .unwrap_or(dist);
+        let min_d = dist.min(word_dist);
+        let prefix_hit = alias.starts_with(&needle) && alias.len().saturating_sub(needle.len()) <= 3;
+        if min_d <= 2 || prefix_hit {
+            let score = if prefix_hit { 0 } else { min_d };
+            if best.as_ref().map_or(true, |(b, _)| score < *b) {
+                best = Some((score, app));
+            }
+        }
+    }
+    Ok(best.map(|(_, a)| a))
 }
 
 pub fn launch_application(
@@ -226,12 +287,19 @@ pub fn launch_application(
     }
 
     let Some(app) = resolve_allowed_app(store, app_query)? else {
+        let hint = match suggest_allowed_app(store, app_query)? {
+            Some(s) => format!(
+                " Did you mean '{}' ({})?",
+                s.alias, s.description
+            ),
+            None => String::new(),
+        };
         return Ok(ActionOutcome {
             allowed: false,
             policy_decision: "BLOCKED_NOT_ALLOWLISTED".into(),
             message: format!(
-                "Application '{}' is not in allowed_apps. Register it with `eva app add <alias> <exe_path> \"<name>\"`.",
-                app_query
+                "Application '{}' is not in allowed_apps.{} Register apps with `eva app add <alias> <exe_path> \"<name>\"`.",
+                app_query, hint
             ),
         });
     };
@@ -548,5 +616,10 @@ mod tests {
         store.set_global_stop(false).unwrap();
         let r2 = launch_application(&store, "paint", None, &deny_all).unwrap();
         assert_eq!(r2.policy_decision, "DENIED_BY_USER");
+
+        // Typo "pain" must NOT silently match "Microsoft Paint", but should suggest "paint"
+        let r_typo = launch_application(&store, "pain", None, &allow_all).unwrap();
+        assert_eq!(r_typo.policy_decision, "BLOCKED_NOT_ALLOWLISTED");
+        assert!(r_typo.message.contains("paint"));
     }
 }

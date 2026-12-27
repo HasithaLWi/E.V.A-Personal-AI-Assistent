@@ -1,0 +1,645 @@
+const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+const tInvoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+
+let activeConvId = null;
+let globalStop = false;
+let lastPrompt = "";
+
+if (!isTauri) {
+  document.querySelectorAll(".tauri-only").forEach(el => { el.style.display = "none"; });
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[m]));
+}
+
+function renderMarkdown(raw) {
+  const safe = esc(raw);
+  const withBlocks = safe.replace(/```(\w*)\n([\s\S]*?)```/g, (_, _lang, code) => `<pre><code>${code}</code></pre>`);
+  return withBlocks
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\n/g, "<br>");
+}
+
+async function httpJson(url, opts = {}) {
+  const r = await fetch(url, opts);
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll(".tab-pane").forEach(el => el.classList.remove("active"));
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+  const pane = document.getElementById(`tab-${name}`);
+  if (pane) pane.classList.add("active");
+  if (btn) btn.classList.add("active");
+
+  if (name === "vault") { browseVault(""); loadQuarantineAndMoves(); }
+  if (name === "guardian") loadGuardian();
+  if (name === "brain") loadBrainData();
+  if (name === "code") loadCodingData();
+  if (name === "skills") loadCodingData();
+  if (name === "cloud") loadCloudData();
+  if (name === "train") loadTrainingModels();
+}
+
+async function refreshStatus() {
+  try {
+    const st = isTauri ? await tInvoke("get_studio_status") : await httpJson("/api/status");
+    globalStop = !!st.global_stop;
+    const bp = document.getElementById("brainPill");
+    const online = !!st.llm_online;
+    bp.textContent = online ? "Brain: ONLINE" : (st.brain_process ? `Brain: ${st.brain_process.note}` : "Brain: OFFLINE");
+    bp.className = "badge " + (online ? "ok" : "warn");
+
+    const sp = document.getElementById("stopPill");
+    sp.textContent = globalStop ? "GLOBAL STOP" : "Authority: Normal";
+    sp.className = "badge " + (globalStop ? "bad" : "ok");
+
+    const sb = document.getElementById("btnGlobalStop");
+    sb.textContent = globalStop ? "Resume" : "Global Stop";
+    sb.className = "sm " + (globalStop ? "ok" : "danger");
+
+    document.getElementById("topMeta").textContent =
+      `RAM ${st.ram_used_gb}/${st.ram_total_gb} GB • C: ${(st.drives?.[0]?.free_gb ?? "-")} GB free`;
+
+    if (st.drives && document.getElementById("driveList")) {
+      document.getElementById("driveList").innerHTML = st.drives.map(d =>
+        `<div class="row"><span>${esc(d.mount)} (${d.free_percent}%)</span><span class="badge ${d.low_space_warning ? "bad" : "ok"}">${d.free_gb} / ${d.total_gb} GB</span></div>`
+      ).join("");
+    }
+    if (st.top_processes && document.getElementById("procList")) {
+      document.getElementById("procList").innerHTML = st.top_processes.map(p =>
+        `<div class="row">
+          <span>${esc(p.name)} <span class="mono">(${p.instances} proc, ${p.total_memory_mb} MB)</span></span>
+          <span>
+            ${p.protected ? `<span class="badge ok">Protected</span>` :
+              `<button class="sm" onclick="protectApp('${esc(p.name)}')">Protect</button> <button class="sm danger" onclick="closeApp('${esc(p.name)}')">Close</button>`}
+          </span>
+        </div>`
+      ).join("");
+    }
+  } catch (e) {
+    document.getElementById("topMeta").textContent = String(e);
+  }
+}
+
+async function startBrain(mode) {
+  if (!isTauri) return;
+  const st = await tInvoke("start_local_brain", { mode });
+  document.getElementById("chatStatus").textContent = st.note || "Starting brain...";
+  setTimeout(refreshStatus, 1200);
+}
+
+async function stopBrain() {
+  if (!isTauri) return;
+  const st = await tInvoke("stop_local_brain");
+  document.getElementById("chatStatus").textContent = st.note || "Stopped brain.";
+  await refreshStatus();
+}
+
+async function toggleStop() {
+  if (isTauri) await tInvoke("toggle_global_stop", { stop: !globalStop });
+  else await httpJson(globalStop ? "/api/resume" : "/api/stop", { method: "POST" });
+  await refreshStatus();
+}
+
+// --- TAB 1: CHAT & APPROVALS ---
+function appendBubble(role, text, extraHtml = "") {
+  const box = document.getElementById("chatMessages");
+  const div = document.createElement("div");
+  div.className = `msg ${role}`;
+  div.innerHTML = `<div>${renderMarkdown(text)}</div>${extraHtml}`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadChat() {
+  const data = isTauri ? await tInvoke("get_chat_history") : await httpJson("/api/chat/history");
+  activeConvId = data.conversation_id;
+
+  const cl = document.getElementById("convList");
+  const convs = data.conversations || [{ id: data.conversation_id, title: data.title || `Session #${data.conversation_id}` }];
+  cl.innerHTML = convs.map(c =>
+    `<div class="conv-item ${c.id === activeConvId ? "active" : ""}" onclick="switchConv(${c.id})">
+      <span>#${c.id} ${esc(c.title)}</span>
+    </div>`
+  ).join("");
+
+  const box = document.getElementById("chatMessages");
+  box.innerHTML = "";
+  const pendingList = data.pending_actions || [];
+  let prevU = "";
+  for (const m of (data.messages || [])) {
+    if (m.role === "user") {
+      prevU = m.content;
+      lastPrompt = m.content;
+      appendBubble("user", m.content);
+    } else {
+      const footer = `<div class="msg-footer">
+        ${m.tool_summary ? `<span class="mono">tools: ${esc(m.tool_summary)}</span>` : ""}
+        <button class="sm ok" data-p="${esc(prevU)}" onclick="sendFeedback('good', this.dataset.p)">👍</button>
+        <button class="sm danger" data-p="${esc(prevU)}" onclick="sendFeedback('bad', this.dataset.p)">👎 Fix</button>
+      </div>`;
+      appendBubble("assistant", m.content, footer);
+    }
+  }
+  for (const p of pendingList) {
+    appendBubble("assistant", `Pending action: **${p.target}** (\`${p.action}\`)`, buildPendingHtml(p));
+  }
+}
+
+function buildPendingHtml(p) {
+  return `<div class="action-card" data-pid="${esc(p.proposal_id)}">
+    <div><span class="badge warn">Level ${p.level}: ${esc(p.action)}</span> <strong>${esc(p.target)}</strong></div>
+    <div class="mono">${esc(p.details)}</div>
+    <div class="toolbar" style="margin:0">
+      <button class="sm ok" onclick="resolveAction('${esc(p.proposal_id)}', true, this.closest('.action-card'))">Approve</button>
+      <button class="sm danger" onclick="resolveAction('${esc(p.proposal_id)}', false, this.closest('.action-card'))">Deny</button>
+    </div>
+  </div>`;
+}
+
+async function resolveAction(proposalId, approve, el) {
+  const res = isTauri
+    ? await tInvoke("resolve_pending_action", { proposalId, approve })
+    : await httpJson("/api/actions/resolve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposal_id: proposalId, approve })
+      });
+  if (el) el.innerHTML = `<span class="badge ${approve ? "ok" : "warn"}">${esc(res.message)}</span>`;
+  await refreshStatus();
+}
+
+async function switchConv(id) {
+  if (!isTauri) return;
+  await tInvoke("switch_conversation", { id });
+  await loadChat();
+}
+
+async function newChat() {
+  if (isTauri) await tInvoke("new_conversation", { title: null });
+  else await httpJson("/api/chat/new", { method: "POST" });
+  await loadChat();
+}
+
+function quickPrompt(txt) {
+  document.getElementById("chatInput").value = txt;
+  sendChat();
+}
+
+function onChatKey(ev) {
+  if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    sendChat();
+  }
+}
+
+async function sendChat() {
+  const inp = document.getElementById("chatInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = "";
+  lastPrompt = text;
+  document.getElementById("btnSend").disabled = true;
+  appendBubble("user", text);
+  document.getElementById("chatStatus").textContent = "Thinking...";
+
+  try {
+    const think = document.getElementById("chkThink").checked;
+    const attachClipboard = document.getElementById("chkClipCtx").checked;
+    const attachWindow = document.getElementById("chkWinCtx").checked;
+    const res = isTauri
+      ? await tInvoke("send_chat_message", { message: text, think, attachClipboard, attachWindow })
+      : await httpJson("/api/chat", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text, think })
+        });
+
+    let extra = "";
+    if (res.pending_actions && res.pending_actions.length) {
+      extra += res.pending_actions.map(buildPendingHtml).join("");
+    }
+    const badges = [];
+    if (res.route_hint === "cloud_consult") badges.push(`<span class="badge warn">hint: cloud_consult</span>`);
+    if (res.tool_trace && res.tool_trace.length) badges.push(`<span class="mono">${esc(res.tool_trace.join(" • "))}</span>`);
+    extra += `<div class="msg-footer">
+      ${badges.join(" ")}
+      <button class="sm ok" data-p="${esc(text)}" onclick="sendFeedback('good', this.dataset.p)">👍</button>
+      <button class="sm danger" data-p="${esc(text)}" onclick="sendFeedback('bad', this.dataset.p)">👎 Fix</button>
+    </div>`;
+    appendBubble("assistant", res.answer, extra);
+    document.getElementById("chatStatus").textContent = `Ready (${res.speed_tps ? res.speed_tps.toFixed(1) + " t/s" : "done"}).`;
+    if (isTauri && document.getElementById("chkAutoSpeak").checked) {
+      tInvoke("voice_speak_ui", { text: res.answer, play: true }).catch(() => {});
+    }
+    await refreshStatus();
+  } catch (e) {
+    document.getElementById("chatStatus").textContent = `Error: ${e.message || e}`;
+  } finally {
+    document.getElementById("btnSend").disabled = false;
+    inp.focus();
+  }
+}
+
+async function sendFeedback(rating, promptText) {
+  let correction = null;
+  if (rating === "bad") {
+    correction = window.prompt("What should E.V.A. have done instead?");
+    if (correction === null) return;
+  }
+  const res = isTauri
+    ? await tInvoke("submit_feedback", { conversationId: activeConvId, prompt: promptText || lastPrompt, rating, correction })
+    : await httpJson("/api/feedback", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation_id: activeConvId, prompt: promptText || lastPrompt, rating, correction })
+      });
+  document.getElementById("chatStatus").textContent = `Saved feedback #${res.feedback_id}.`;
+}
+
+// --- TAB 2: D:\ VAULT, CLEANER & ORGANIZER ---
+async function browseVault(rel) {
+  document.getElementById("vaultBreadcrumb").textContent = `D:\\PersonalAI${rel ? "\\" + rel : ""}`;
+  if (!isTauri) {
+    document.getElementById("vaultList").innerHTML = `<div class="mono">Vault folder browser runs inside E.V.A. Desktop Studio (or use CLI).</div>`;
+    return;
+  }
+  const items = await tInvoke("browse_vault", { relPath: rel });
+  document.getElementById("vaultList").innerHTML = items.map(it => {
+    const childRel = rel ? `${rel}\\${it.name}` : it.name;
+    const click = it.is_dir ? `onclick="browseVault('${esc(childRel.replace(/\\/g, "\\\\"))}')"` : "";
+    const kb = it.is_dir ? "DIR" : `${(it.size_bytes / 1024).toFixed(1)} KB`;
+    return `<div class="row" ${click} style="${it.is_dir ? "cursor:pointer" : ""}">
+      <span>${it.is_dir ? "📁" : "📄"} ${esc(it.name)}</span><span class="mono">${kb}</span>
+    </div>`;
+  }).join("") || `<div class="mono">Empty folder.</div>`;
+}
+
+async function cleanCacheTemp() {
+  if (!isTauri) return;
+  const r = await tInvoke("clean_personalai_temp");
+  document.getElementById("chatStatus").textContent = `Cleaned ${r.removed_entries} temp item(s) from D:\\PersonalAI\\Cache\\temp.`;
+  await browseVault("Cache");
+}
+
+async function scanTemp() {
+  const rep = isTauri ? await tInvoke("scan_temp_storage", { path: null }) : null;
+  if (!rep) return;
+  document.getElementById("storageResults").innerHTML =
+    `<div class="row"><strong>Temp total: ${rep.total_mb} MB (${rep.file_count} files)</strong></div>` +
+    (rep.largest_files || []).slice(0, 8).map(f => `<div class="row"><span class="mono">${esc(f.path)}</span><span>${f.size_mb} MB</span></div>`).join("");
+}
+
+async function scanDupes() {
+  const p = document.getElementById("dupePath").value.trim();
+  if (!p || !isTauri) return;
+  const rep = await tInvoke("scan_duplicates", { path: p });
+  document.getElementById("storageResults").innerHTML =
+    `<div class="row"><strong>${rep.duplicate_group_count} duplicate group(s), ${rep.total_reclaimable_mb} MB reclaimable</strong></div>` +
+    (rep.groups || []).map(g => `<div class="row"><span class="mono">${esc(g.paths.join(" | "))}</span><button class="sm danger" onclick="quarantineGroup(${esc(JSON.stringify(g.paths.slice(1)))})">Quarantine Extras</button></div>`).join("");
+}
+
+async function quarantineGroup(paths) {
+  await tInvoke("quarantine_files_ui", { paths, reason: "duplicate cleanup" });
+  await loadQuarantineAndMoves();
+}
+
+async function organizeFolder() {
+  const dir = document.getElementById("orgDir").value.trim();
+  if (!dir) return;
+  const rep = isTauri
+    ? await tInvoke("organize_folder_ui", { dir, reason: "studio organize" })
+    : await httpJson("/api/organize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir }) });
+  document.getElementById("chatStatus").textContent = `Organized ${rep.moved_count} file(s) -> batch ${rep.batch_id}`;
+  await loadQuarantineAndMoves();
+}
+
+async function loadQuarantineAndMoves() {
+  const data = isTauri ? await tInvoke("list_quarantine_and_moves") : { quarantine: await httpJson("/api/quarantine"), file_moves: await httpJson("/api/organize/moves") };
+  const qHtml = (data.quarantine || []).map(b =>
+    `<div class="row"><span>Quarantine ${esc(b.batch_id)} (${b.file_count} files, ${b.status})</span>
+      ${b.status === "active" && isTauri ? `<button class="sm ok" onclick="restoreQ('${esc(b.batch_id)}')">Restore</button>` : ""}</div>`
+  ).join("");
+  const mHtml = (data.file_moves || []).slice(0, 8).map(m =>
+    `<div class="row"><span class="mono">${esc(m.batch_id)}: ${esc(m.source_path)} → ${esc(m.dest_path)}</span><span class="badge">${esc(m.status)}</span></div>`
+  ).join("");
+  document.getElementById("quarantineList").innerHTML = qHtml + mHtml || `<div class="mono">No quarantine or move records.</div>`;
+}
+
+async function restoreQ(batchId) {
+  await tInvoke("restore_quarantine_ui", { batchId });
+  await loadQuarantineAndMoves();
+}
+
+// --- TAB 3: GUARDIAN, WINDOWS & APPS ---
+async function loadGuardian() {
+  await refreshStatus();
+  if (isTauri) {
+    const g = await tInvoke("get_guardian_data");
+    document.getElementById("watchdogList").innerHTML = (g.watchdog || []).map(e =>
+      `<div class="row"><span>${esc(e.summary)}</span><span class="badge ${e.severity === "warn" ? "warn" : "ok"}">${esc(e.category)}</span></div>`
+    ).join("");
+    document.getElementById("winList").innerHTML = (g.open_windows || []).map(w =>
+      `<div class="row"><span>${esc(w.title)} <span class="mono">(${esc(w.process_name)})</span></span>
+        <span>
+          <button class="sm" onclick="pinWin(${w.hwnd}, ${!w.is_topmost})">${w.is_topmost ? "Unpin" : "Pin"}</button>
+          <button class="sm" onclick="snapWin(${w.hwnd}, 'left')">L</button>
+          <button class="sm" onclick="snapWin(${w.hwnd}, 'right')">R</button>
+        </span></div>`
+    ).join("");
+    document.getElementById("allowedAndDevices").innerHTML =
+      (g.devices || []).map(d => `<div class="row"><span class="badge warn">${esc(d.kind)}</span><span>${esc(d.name)}</span></div>`).join("") +
+      (g.allowed_apps || []).map(a => `<div class="row"><span>${esc(a.description)} <span class="mono">(${esc(a.alias)})</span></span><span class="mono">${esc(a.executable)}</span></div>`).join("");
+  } else {
+    const wd = await httpJson("/api/watchdog");
+    document.getElementById("watchdogList").innerHTML = wd.map(e =>
+      `<div class="row"><span>${esc(e.summary)}</span><span class="badge ${e.severity === "warn" ? "warn" : "ok"}">${esc(e.category)}</span></div>`
+    ).join("");
+  }
+}
+
+async function runWatchdog() {
+  if (isTauri) await tInvoke("run_watchdog_now");
+  else await httpJson("/api/watchdog/tick", { method: "POST" });
+  await loadGuardian();
+}
+
+async function discoverApps() {
+  const apps = isTauri ? await tInvoke("discover_installed_apps") : await httpJson("/api/apps/discover");
+  document.getElementById("discoveredApps").innerHTML = apps.map(a =>
+    `<div class="row"><span>${esc(a.name)} <span class="mono">(${esc(a.alias)})</span></span>
+      <button class="sm ok" onclick="allowApp('${esc(a.alias)}','${esc(a.executable.replace(/\\/g,"\\\\"))}','${esc(a.name)}')">Allow</button></div>`
+  ).join("");
+}
+
+async function allowApp(alias, executable, name) {
+  if (isTauri) await tInvoke("allow_app_ui", { alias, executable, name });
+  else await httpJson("/api/apps/allow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias, executable, name }) });
+  await loadGuardian();
+}
+
+async function protectApp(name) { await tInvoke("protect_app_ui", { name, reason: "User protected from Guardian tab" }); await refreshStatus(); }
+async function closeApp(target) { await tInvoke("close_process_ui", { target }); await refreshStatus(); }
+async function pinWin(hwnd, topmost) { await tInvoke("pin_window_ui", { hwnd, topmost }); await loadGuardian(); }
+async function snapWin(hwnd, preset) { await tInvoke("snap_window_ui", { hwnd, preset }); }
+async function resetWindows() { await tInvoke("restore_all_windows_ui"); await loadGuardian(); }
+
+// --- TAB 4: BRAIN & WORLD ---
+async function loadBrainData() {
+  const d = isTauri ? await tInvoke("get_brain_data") : { world_facts: await httpJson("/api/world"), memories: [], knowledge_docs: [] };
+  document.getElementById("worldList").innerHTML = (d.world_facts || []).map(f =>
+    `<div class="row"><span><strong>${esc(f.subject)}.${esc(f.predicate)}</strong> = ${esc(f.object_value)}</span>
+      <span>${f.approval_status === "inferred_pending"
+        ? `<button class="sm ok" onclick="approveFact(${f.id}, 'verified_user')">Approve</button> <button class="sm danger" onclick="approveFact(${f.id}, 'rejected')">Reject</button>`
+        : `<span class="badge ok">${esc(f.approval_status)}</span>`}</span></div>`
+  ).join("") || `<div class="mono">No facts yet.</div>`;
+  document.getElementById("memoryList").innerHTML = (d.memories || []).map(m =>
+    `<div class="row"><span>[${esc(m.kind)}] ${esc(m.key)}</span><span class="mono">${esc(m.value)}</span></div>`
+  ).join("");
+  document.getElementById("ragList").innerHTML = (d.knowledge_docs || []).map(p =>
+    `<div class="row"><span class="mono">${esc(p)}</span></div>`
+  ).join("");
+}
+
+async function approveFact(id, status) {
+  if (isTauri) await tInvoke("approve_world_fact", { id, status });
+  else await httpJson("/api/world/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+  await loadBrainData();
+}
+
+async function addWorldFact() {
+  if (!isTauri) return;
+  await tInvoke("add_world_fact_ui", {
+    category: document.getElementById("wfCat").value,
+    subject: document.getElementById("wfSub").value,
+    predicate: document.getElementById("wfPred").value,
+    value: document.getElementById("wfVal").value,
+  });
+  await loadBrainData();
+}
+
+async function saveKnowledgeNote() {
+  if (!isTauri) return;
+  await tInvoke("save_knowledge_note", {
+    filename: document.getElementById("noteName").value,
+    content: document.getElementById("noteBody").value,
+  });
+  await loadBrainData();
+}
+
+async function searchRag() {
+  if (!isTauri) return;
+  const hits = await tInvoke("search_knowledge_ui", { query: document.getElementById("ragQuery").value });
+  document.getElementById("ragList").innerHTML = hits.map(h =>
+    `<div class="row"><span><strong>${esc(h.path)}</strong><br><span class="mono">${esc(h.content.slice(0,180))}</span></span></div>`
+  ).join("") || `<div class="mono">No hits.</div>`;
+}
+
+async function runBrainGc() {
+  if (!isTauri) return;
+  const rep = await tInvoke("run_brain_gc_ui");
+  document.getElementById("chatStatus").textContent = `Brain GC complete: pruned ${rep.chatter_messages_pruned} chatter, ${rep.old_messages_pruned} old msgs.`;
+  await loadBrainData();
+}
+
+// --- TAB 5 & 6: CODING & SKILLS ---
+async function loadCodingData() {
+  const d = isTauri ? await tInvoke("get_coding_data") : { projects: [], sessions: await httpJson("/api/sessions"), skills: await httpJson("/api/skills") };
+  document.getElementById("projList").innerHTML = (d.projects || []).map(p =>
+    `<div class="row"><span><strong>${esc(p.name)}</strong> (${esc(p.language || "-")})</span><span class="mono">${esc(p.path)}</span></div>`
+  ).join("") || `<div class="mono">No projects registered.</div>`;
+  document.getElementById("sessionList").innerHTML = (d.sessions || []).map(s =>
+    `<div class="row"><span>[${esc(s.project_name || "general")}] ${esc(s.summary)}</span></div>`
+  ).join("") || `<div class="mono">No sessions yet.</div>`;
+  document.getElementById("skillList").innerHTML = (d.skills || []).map(s =>
+    `<div class="row"><span><strong>${esc(s.name)}</strong> <span class="mono">(${esc(s.status)})</span></span>
+      ${isTauri ? `<button class="sm primary" onclick="runSkill('${esc(s.id)}')">Run</button>` : ""}</div>`
+  ).join("");
+}
+
+async function addProject() {
+  if (!isTauri) return;
+  await tInvoke("add_project_ui", {
+    name: document.getElementById("projName").value,
+    path: document.getElementById("projPath").value,
+    lang: document.getElementById("projLang").value || null,
+    ide: null,
+  });
+  await loadCodingData();
+}
+
+async function loadGitDiff() {
+  if (!isTauri) return;
+  const d = await tInvoke("project_git_diff_ui", { path: document.getElementById("codeTarget").value, staged: false });
+  document.getElementById("codeOutput").textContent = `${d.stat}\n\n${d.redacted_diff}`;
+}
+
+async function runTests() {
+  if (!isTauri) return;
+  document.getElementById("codeOutput").textContent = "Running allowlisted test suite...";
+  const r = await tInvoke("run_project_tests_ui", { path: document.getElementById("codeTarget").value });
+  document.getElementById("codeOutput").textContent = `${r.runner} (succeeded=${r.succeeded})\n\n${r.output_preview}`;
+}
+
+async function runSkill(id) {
+  const rep = await tInvoke("run_skill_ui", { id });
+  document.getElementById("skillOutput").textContent = JSON.stringify(rep, null, 2);
+}
+
+// --- TAB 7: WEB SCRAPER & CLOUD ---
+async function scrapeUrl() {
+  const url = document.getElementById("scrapeUrl").value.trim();
+  const headless = document.getElementById("chkHeadless").checked;
+  const saveToRag = document.getElementById("chkScrapeRag").checked;
+  document.getElementById("scrapeOutput").textContent = "Scraping public webpage...";
+  try {
+    const rep = isTauri
+      ? await tInvoke("scrape_webpage_ui", { url, headless, saveToRag })
+      : await httpJson("/api/research/scrape", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, headless, save_to_rag: saveToRag }) });
+    document.getElementById("scrapeOutput").textContent =
+      `URL: ${rep.url} (headless_edge=${rep.used_headless_edge}, saved=${rep.saved_knowledge_path || "no"})\n\n${rep.markdown}`;
+  } catch (e) {
+    document.getElementById("scrapeOutput").textContent = `Error: ${e.message || e}`;
+  }
+}
+
+async function loadCloudData() {
+  const d = isTauri ? await tInvoke("get_cloud_data") : { providers: [], consultations: await httpJson("/api/consultations") };
+  document.getElementById("providerList").innerHTML = (d.providers || []).map(p =>
+    `<div class="row"><span><strong>${esc(p.id)}</strong> (${esc(p.provider)} / ${esc(p.model)})</span><span class="badge ok">${esc(p.key_source)} • ${esc(p.status)}</span></div>`
+  ).join("") || `<div class="mono">No provider profiles added.</div>`;
+  document.getElementById("consultList").innerHTML = (d.consultations || []).map(c =>
+    `<div class="row"><span>#${c.id} <strong>${esc(c.problem)}</strong> (${esc(c.provider_profile)})<br><span class="mono">${esc((c.external_advice || "").slice(0,140))}</span></span></div>`
+  ).join("") || `<div class="mono">No consultations logged.</div>`;
+}
+
+async function addProvider() {
+  if (!isTauri) return;
+  await tInvoke("add_provider_ui", {
+    id: document.getElementById("pvId").value,
+    provider: document.getElementById("pvKind").value,
+    label: document.getElementById("pvId").value,
+    baseUrl: document.getElementById("pvUrl").value,
+    model: document.getElementById("pvModel").value,
+    apiKeyEnv: "",
+  });
+  await loadCloudData();
+}
+
+async function saveCredKey() {
+  if (!isTauri) return;
+  await tInvoke("set_provider_key_ui", {
+    id: document.getElementById("keyProfId").value,
+    secret: document.getElementById("keySecret").value,
+  });
+  document.getElementById("keySecret").value = "";
+  await loadCloudData();
+}
+
+async function askCloud() {
+  if (!isTauri) return;
+  await tInvoke("consult_provider_ui", {
+    profileId: document.getElementById("cProf").value,
+    problem: document.getElementById("cProb").value,
+    question: document.getElementById("cPrompt").value,
+  });
+  await loadCloudData();
+}
+
+// --- TAB 8: TRAINING, LORA & VOICE ---
+async function loadTrainingModels() {
+  const d = isTauri ? await tInvoke("get_training_and_models") : { training_examples: [], models: (await httpJson("/api/models")).models, voice: null };
+  document.getElementById("trainList").innerHTML = (d.training_examples || []).map(ex =>
+    `<div class="row"><span>#${ex.id} ${esc(ex.instruction)} <span class="mono">(${esc(ex.source)})</span></span>
+      <span class="badge ${ex.approved ? "ok" : "warn"}">${ex.approved ? "approved" : "pending"}</span></div>`
+  ).join("") || `<div class="mono">No training examples curated yet.</div>`;
+  document.getElementById("modelList").innerHTML = (d.models || []).map(m =>
+    `<div class="row"><span><strong>${esc(m.version)}</strong> score=${m.eval_score} <span class="mono">${esc(m.adapter_path)}</span></span>
+      ${m.status === "active" ? `<span class="badge ok">active</span>` : `<button class="sm" onclick="activateModel('${esc(m.version)}')">Activate</button>`}</div>`
+  ).join("") || `<div class="mono">No LoRA adapters registered yet.</div>`;
+  if (d.voice) {
+    document.getElementById("voiceStatusBox").textContent =
+      `Whisper STT: ${d.voice.whisper_ready ? "READY" : "Not installed"} (${(d.voice.whisper_models || []).length} model) • Piper TTS: ${d.voice.piper_ready ? "READY" : "Not installed"} (${(d.voice.piper_models || []).length} model)`;
+  }
+}
+
+async function exportDataset() {
+  const res = isTauri ? await tInvoke("export_training_ui") : await httpJson("/api/training/export", { method: "POST" });
+  document.getElementById("chatStatus").textContent = `Exported ${res.exported} training examples -> ${res.path}`;
+}
+
+async function registerModel() {
+  if (!isTauri) return;
+  await tInvoke("register_and_activate_model", {
+    version: document.getElementById("mVer").value,
+    adapterPath: document.getElementById("mPath").value,
+    score: parseFloat(document.getElementById("mScore").value || "0.9"),
+    notes: "Registered via Studio",
+  });
+  await loadTrainingModels();
+}
+
+async function activateModel(version) {
+  if (isTauri) await tInvoke("activate_model_ui", { version });
+  else await httpJson("/api/models/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }) });
+  await loadTrainingModels();
+}
+
+async function speakTest() {
+  await tInvoke("voice_speak_ui", { text: document.getElementById("ttsText").value, play: true });
+}
+
+async function micListen() {
+  if (!isTauri) return;
+  const btn = document.getElementById("btnMic");
+  btn.disabled = true;
+  document.getElementById("chatStatus").textContent = "Recording 5s microphone audio...";
+  try {
+    const txt = await tInvoke("voice_listen_ui", { seconds: 5 });
+    document.getElementById("chatInput").value = txt;
+    document.getElementById("chatStatus").textContent = "Transcribed audio ready.";
+  } catch (e) {
+    document.getElementById("chatStatus").textContent = `Mic/Whisper: ${e}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- FLOATDECK WINDOWS & CAPTURES ---
+function minimizeToOrb() { if (isTauri) tInvoke("switch_to_orb"); }
+function openCompanion(kind) { if (isTauri) tInvoke("open_companion_tool", { kind }); }
+
+async function captureScreenNow() {
+  if (!isTauri) return;
+  try {
+    const cap = await tInvoke("capture_foreground_window_ui");
+    showCaptureCard(cap);
+  } catch (e) {
+    document.getElementById("chatStatus").textContent = String(e);
+  }
+}
+
+function showCaptureCard(cap) {
+  const box = document.getElementById("capturePreviewBox");
+  if (!box) return;
+  box.innerHTML = `<div style="margin-top:8px">
+    <div><strong>${esc(cap.title)}</strong> <button class="sm primary" onclick='pinSticky(${JSON.stringify(cap.title)}, ${JSON.stringify(cap.data_url)})'>Pin Sticky Note</button></div>
+    <img src="${cap.data_url}" style="max-width:100%;border-radius:8px;margin-top:6px;border:1px solid var(--border)" />
+  </div>`;
+}
+
+function pinSticky(title, imageDataUrl) {
+  tInvoke("open_sticky_note", { title, imageDataUrl });
+}
+
+if (window.__TAURI__ && window.__TAURI__.event) {
+  window.__TAURI__.event.listen("eva://capture-ready", ev => showCaptureCard(ev.payload));
+}
+
+refreshStatus();
+loadChat();
+setInterval(refreshStatus, 12000);

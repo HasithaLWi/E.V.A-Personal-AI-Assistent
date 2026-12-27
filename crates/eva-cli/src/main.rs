@@ -6,11 +6,13 @@ use eva_core::coding;
 use eva_core::config::EvaConfig;
 use eva_core::guardian;
 use eva_core::learning;
-use eva_core::llm::LlmClient;
+use eva_core::llm::{ChatMessage, LlmClient};
 use eva_core::memory::{BrainStore, RetentionPolicy};
+use eva_core::organizer;
 use eva_core::providers;
 use eva_core::quarantine;
 use eva_core::rag;
+use eva_core::research;
 use eva_core::skills;
 use eva_core::voice;
 use eva_core::watchdog;
@@ -177,6 +179,12 @@ enum Commands {
         action: ConsultAction,
     },
 
+    /// Search or fetch official public docs APIs (crates.io, Stack Exchange, Wikipedia, Tavily)
+    Research {
+        #[command(subcommand)]
+        action: ResearchAction,
+    },
+
     /// Inspect projects, gather redacted code context, create worktrees, or run tests
     Code {
         #[command(subcommand)]
@@ -200,6 +208,31 @@ enum Commands {
         #[command(subcommand)]
         action: VoiceAction,
     },
+
+    /// Inspect connected removable drives and portable/MTP USB devices
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+
+    /// Safely sort files inside a user folder (`Downloads`, `Screenshots`) with undo support
+    Organize {
+        dir: PathBuf,
+        #[arg(long, default_value = "user folder organization")]
+        reason: String,
+    },
+
+    /// Undo a previous `eva organize` batch using SQLite file_moves history
+    OrganizeUndo { batch_id: String },
+
+    /// Preview redacted text currently on the Windows clipboard
+    Clipboard,
+}
+
+#[derive(Subcommand)]
+enum DeviceAction {
+    /// List connected removable USB drives and portable/MTP devices
+    List,
 }
 
 #[derive(Subcommand)]
@@ -292,6 +325,12 @@ enum SessionAction {
 #[derive(Subcommand)]
 enum AppAction {
     List,
+    /// Discover installed desktop apps from Windows Start Menu shortcuts
+    Discover {
+        /// Automatically allowlist newly discovered apps (skipping protected/forbidden binaries)
+        #[arg(long)]
+        auto_add: bool,
+    },
     Add {
         alias: String,
         executable: String,
@@ -375,6 +414,12 @@ enum ProviderAction {
     },
     /// Reset a provider profile status back to 'available'
     Reset { id: String },
+    /// Store a provider API key securely in Windows Credential Manager (reads from stdin)
+    SetKey { id: String },
+    /// Check whether a provider key is found in Credential Manager or env var (never prints key)
+    KeyStatus { id: String },
+    /// Remove a provider API key from Windows Credential Manager
+    DeleteKey { id: String },
 }
 
 #[derive(Subcommand)]
@@ -384,12 +429,57 @@ enum ConsultAction {
         #[arg(default_value_t = 15)]
         limit: usize,
     },
-    /// Ask an authorized provider profile with secret redaction and Y/N preview
+    /// Ask an authorized provider profile with secret redaction, Y/N preview, and failover
     Ask {
         profile_id: String,
         #[arg(long, default_value = "technical consultation")]
         problem: String,
         question: Vec<String>,
+    },
+    /// Record local verification evaluation & outcome for a past consultation
+    Eval {
+        id: i64,
+        #[arg(long, default_value = "verified")]
+        outcome: String,
+        evaluation: Vec<String>,
+    },
+    /// Compare a stored consultation's advice against a local project's stack & safety rules
+    Compare { id: i64, project_path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ResearchAction {
+    /// Query official public APIs (auto | crates | stackoverflow | wikipedia | tavily)
+    Search {
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Save results into Brain\Knowledge and re-index SQLite FTS5 RAG
+        #[arg(long)]
+        save: bool,
+        query: Vec<String>,
+    },
+    /// Fetch a single public documentation URL (blocks private/loopback hosts)
+    Fetch {
+        url: String,
+        /// Save fetched plain-text excerpt into Brain\Knowledge and re-index RAG
+        #[arg(long)]
+        save: bool,
+    },
+    /// Scrape a public webpage into clean Markdown (supports --headless Edge JS render)
+    Scrape {
+        url: String,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        save: bool,
+    },
+    /// Politely crawl same-origin public docs pages (up to 6 pages, respects robots.txt)
+    Crawl {
+        url: String,
+        #[arg(long, default_value_t = 4)]
+        pages: usize,
+        #[arg(long)]
+        save: bool,
     },
 }
 
@@ -399,6 +489,14 @@ enum CodeAction {
     Scan { path: PathBuf },
     /// Collect compact, secret-redacted code context matching query terms
     Context { path: PathBuf, query: Vec<String> },
+    /// Show git diff stats & redacted patch (optionally explain via local llama-server)
+    Diff {
+        path: PathBuf,
+        #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        explain: bool,
+    },
     /// Create an isolated Git branch + worktree (requires Y/N confirmation)
     Worktree {
         repo: PathBuf,
@@ -436,8 +534,31 @@ enum ModelAction {
 
 #[derive(Subcommand)]
 enum VoiceAction {
-    /// Check whether whisper.cpp and piper binaries exist in D:\PersonalAI\Runtime
+    /// Check whether whisper.cpp, piper, and voice models exist in D:\PersonalAI\Runtime
     Status,
+    /// Transcribe a local WAV file using whisper.cpp
+    Transcribe {
+        wav: PathBuf,
+        #[arg(long)]
+        model: Option<PathBuf>,
+    },
+    /// Synthesize text to a local WAV file using piper.exe (optionally play it)
+    Speak {
+        #[arg(long, default_value = r"D:\PersonalAI\Cache\temp\eva_reply.wav")]
+        out: PathBuf,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        play: bool,
+        text: Vec<String>,
+    },
+    /// Record microphone audio (1-20s) via native winmm.dll and transcribe with whisper.cpp
+    Listen {
+        #[arg(long, default_value_t = 5)]
+        secs: u64,
+        #[arg(long)]
+        model: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -479,7 +600,7 @@ fn main() -> Result<()> {
             if !session.summary.trim().is_empty() {
                 println!("Resumed summary:\n{}", session.summary.trim());
             }
-            println!("Commands: /new, /clear, /summary, /world, /approve <id>, /good, /bad <fix>, /stop, /resume, exit");
+            println!("Commands: /new, /clear, /summary, /world, /approve <id>, /consult <profile> <q>, /research <q>, /good, /bad <fix>, /stop, /resume, exit");
 
             let mut last_prompt: Option<String> = None;
 
@@ -560,6 +681,59 @@ fn main() -> Result<()> {
                     continue;
                 }
 
+                if let Some(rest) = trimmed.strip_prefix("/consult ") {
+                    let mut parts = rest.trim().splitn(2, char::is_whitespace);
+                    let prof = parts.next().unwrap_or("").trim();
+                    let q = parts.next().unwrap_or("").trim();
+                    if prof.is_empty() || q.is_empty() {
+                        println!("Usage: /consult <profile_id> <question>");
+                    } else {
+                        match providers::consult_with_failover(
+                            &cfg,
+                            &store,
+                            prof,
+                            "chat consultation",
+                            q,
+                            &prompt_user_confirm,
+                        ) {
+                            Ok((cid, resp)) => {
+                                println!(
+                                    "\n[Consultation #{} | {} / {}]\n{}",
+                                    cid, resp.provider_id, resp.model, resp.content
+                                );
+                            }
+                            Err(e) => eprintln!("Consultation error: {}", e),
+                        }
+                    }
+                    continue;
+                }
+                if let Some(q) = trimmed.strip_prefix("/research ") {
+                    match BrainStore::open(&cfg.db_path).and_then(|mut rstore| {
+                        research::search_official_docs(
+                            &cfg,
+                            &mut rstore,
+                            q.trim(),
+                            "auto",
+                            true,
+                            &prompt_user_confirm,
+                        )
+                    }) {
+                        Ok(rep) => {
+                            println!(
+                                "\n[Research ({}) | consultation={:?}]",
+                                rep.source, rep.consultation_id
+                            );
+                            for h in rep.hits {
+                                println!("  - {} : {} ({})", h.title, h.snippet, h.url);
+                            }
+                            if let Some(p) = rep.saved_knowledge_path {
+                                println!("  Saved to RAG: {}", p);
+                            }
+                        }
+                        Err(e) => eprintln!("Research error: {}", e),
+                    }
+                    continue;
+                }
                 if trimmed.eq_ignore_ascii_case("/stop") {
                     store.set_global_stop(true)?;
                     println!("GLOBAL STOP activated. All Level 2+ OS actions are blocked.");
@@ -981,6 +1155,28 @@ fn main() -> Result<()> {
                     println!("- {} -> {} ({})", a.alias, a.executable, a.description);
                 }
             }
+            AppAction::Discover { auto_add } => {
+                let found = guardian::discover_installed_apps()?;
+                println!("Discovered {} Start Menu app(s):", found.len());
+                let mut added = 0usize;
+                for app in &found {
+                    if auto_add
+                        && authority::register_allowed_app(
+                            &store,
+                            &app.alias,
+                            &app.executable,
+                            &app.name,
+                        )
+                        .is_ok()
+                    {
+                        added += 1;
+                    }
+                    println!("- {} ({}) -> {}", app.alias, app.name, app.executable);
+                }
+                if auto_add {
+                    println!("Auto-allowlisted {} app(s).", added);
+                }
+            }
             AppAction::Add {
                 alias,
                 executable,
@@ -1182,9 +1378,10 @@ fn main() -> Result<()> {
                     println!("No provider profiles configured yet.");
                 } else {
                     for p in list {
+                        let src = providers::provider_key_source(&p);
                         println!(
-                            "- {} [{} | {}] {} -> {} (model={}, key_env={})",
-                            p.id, p.provider, p.status, p.label, p.base_url, p.model, p.api_key_env
+                            "- {} [{} | {} | key={}] {} -> {} (model={}, key_env={})",
+                            p.id, p.provider, p.status, src, p.label, p.base_url, p.model, p.api_key_env
                         );
                     }
                 }
@@ -1214,6 +1411,44 @@ fn main() -> Result<()> {
                 store.set_provider_status(&id, "available", None)?;
                 println!("Provider profile '{}' reset to 'available'.", id);
             }
+            ProviderAction::SetKey { id } => {
+                print!("Enter API key for '{}' (stored in Windows Credential Manager, never SQLite): ", id);
+                io::stdout().flush()?;
+                let mut key = String::new();
+                io::stdin().read_line(&mut key)?;
+                providers::store_provider_key(&id, key.trim())?;
+                println!(
+                    "Stored API key securely in Windows Credential Manager target '{}'.",
+                    providers::cred_target_for(&id)
+                );
+            }
+            ProviderAction::KeyStatus { id } => {
+                let profiles = store.list_provider_profiles()?;
+                if let Some(p) = profiles.into_iter().find(|p| p.id == id) {
+                    println!(
+                        "Profile '{}' key source: {} (target='{}', env='{}')",
+                        p.id,
+                        providers::provider_key_source(&p),
+                        providers::cred_target_for(&p.id),
+                        p.api_key_env
+                    );
+                } else {
+                    let has_cred = providers::read_provider_key_from_credman(&id).is_some();
+                    println!(
+                        "Credential Manager target '{}': {}",
+                        providers::cred_target_for(&id),
+                        if has_cred { "FOUND" } else { "MISSING" }
+                    );
+                }
+            }
+            ProviderAction::DeleteKey { id } => {
+                let removed = providers::delete_provider_key(&id);
+                println!(
+                    "Credential Manager target '{}': {}",
+                    providers::cred_target_for(&id),
+                    if removed { "DELETED" } else { "NOT FOUND" }
+                );
+            }
         },
         Commands::Consult { action } => match action {
             ConsultAction::List { limit } => {
@@ -1241,7 +1476,7 @@ fn main() -> Result<()> {
                 }
                 let route = providers::recommend_route(&q);
                 println!("Routing hint: {}", route);
-                let (cid, resp) = providers::consult_provider(
+                let (cid, resp) = providers::consult_with_failover(
                     &cfg,
                     &store,
                     &profile_id,
@@ -1253,6 +1488,111 @@ fn main() -> Result<()> {
                     "\n[Consultation #{} | {} / {}]\n{}",
                     cid, resp.provider_id, resp.model, resp.content
                 );
+            }
+            ConsultAction::Eval {
+                id,
+                outcome,
+                evaluation,
+            } => {
+                let text = evaluation.join(" ");
+                if store.update_consultation_evaluation(id, &text, &outcome)? {
+                    println!("Updated consultation #{} -> outcome='{}'.", id, outcome);
+                } else {
+                    anyhow::bail!("Consultation #{} not found.", id);
+                }
+            }
+            ConsultAction::Compare { id, project_path } => {
+                let rec = store
+                    .get_consultation(id)?
+                    .ok_or_else(|| anyhow::anyhow!("Consultation #{} not found.", id))?;
+                let check = coding::compare_advice_with_project(&project_path, &rec.external_advice)?;
+                println!(
+                    "Consultation #{} vs {} ({:?}):",
+                    id, check.project_type, check.manifests
+                );
+                for n in check.compatible_notes {
+                    println!("  [OK] {}", n);
+                }
+                for w in check.warnings {
+                    println!("  [WARN] {}", w);
+                }
+            }
+        },
+        Commands::Research { action } => match action {
+            ResearchAction::Search {
+                source,
+                save,
+                query,
+            } => {
+                let q = query.join(" ");
+                let rep = research::search_official_docs(
+                    &cfg,
+                    &mut store,
+                    &q,
+                    &source,
+                    save,
+                    &prompt_user_confirm,
+                )?;
+                println!(
+                    "Research ({}) — {} hit(s) | consultation={:?}",
+                    rep.source,
+                    rep.hits.len(),
+                    rep.consultation_id
+                );
+                for h in rep.hits {
+                    println!("  - {} | {} ({})", h.title, h.snippet, h.url);
+                }
+                if let Some(p) = rep.saved_knowledge_path {
+                    println!("Saved to Knowledge RAG: {}", p);
+                }
+            }
+            ResearchAction::Fetch { url, save } => {
+                let (excerpt, saved) =
+                    research::fetch_doc_url(&cfg, &mut store, &url, save, &prompt_user_confirm)?;
+                println!("{}\n", excerpt);
+                if let Some(p) = saved {
+                    println!("Saved to Knowledge RAG: {}", p);
+                }
+            }
+            ResearchAction::Scrape {
+                url,
+                headless,
+                save,
+            } => {
+                let rep = research::scrape_webpage(
+                    &cfg,
+                    Some(&mut store),
+                    &url,
+                    headless,
+                    save,
+                    &prompt_user_confirm,
+                )?;
+                println!(
+                    "Scraped {} (headless_edge={}, links={}, redactions={}):\n\n{}",
+                    rep.url, rep.used_headless_edge, rep.links_found, rep.redactions, rep.markdown
+                );
+                if let Some(p) = rep.saved_knowledge_path {
+                    println!("\nSaved to Knowledge RAG: {}", p);
+                }
+            }
+            ResearchAction::Crawl { url, pages, save } => {
+                let reps = research::crawl_docs_site(
+                    &cfg,
+                    Some(&mut store),
+                    &url,
+                    pages,
+                    save,
+                    &prompt_user_confirm,
+                )?;
+                println!("Crawled {} page(s):", reps.len());
+                for r in reps {
+                    println!(
+                        "- {} ({} chars, saved={:?})",
+                        r.url,
+                        r.markdown.len(),
+                        r.saved_knowledge_path
+                    );
+                }
             }
         },
         Commands::Code { action } => match action {
@@ -1276,6 +1616,32 @@ fn main() -> Result<()> {
                 } else {
                     for s in snippets {
                         println!("--- {} ---\n{}\n", s.file, s.content);
+                    }
+                }
+            }
+            CodeAction::Diff {
+                path,
+                staged,
+                explain,
+            } => {
+                let rep = coding::git_diff_summary(&path, staged)?;
+                println!(
+                    "Diff ({}): redactions={} truncated={}\n{}\n",
+                    if rep.staged { "staged" } else { "working tree" },
+                    rep.redactions,
+                    rep.truncated,
+                    if rep.stat.is_empty() { "(no changes)" } else { &rep.stat }
+                );
+                if !rep.redacted_diff.trim().is_empty() {
+                    println!("{}", rep.redacted_diff);
+                    if explain {
+                        let client = LlmClient::new(&cfg);
+                        let msgs = vec![
+                            ChatMessage::system("You are E.V.A. Summarize the following redacted git diff concisely in bullet points, highlighting risks or bugs."),
+                            ChatMessage::user(rep.redacted_diff.chars().take(3500).collect::<String>()),
+                        ];
+                        let reply = client.chat_completion(&msgs, &[], false, 0.1, 512)?;
+                        println!("\n[Local Diff Explanation]\n{}", reply.content);
                     }
                 }
             }
@@ -1373,19 +1739,73 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Device { action } => match action {
+            DeviceAction::List => {
+                let devs = guardian::list_connected_devices();
+                if devs.is_empty() {
+                    println!("No removable drives or portable MTP/USB devices detected.");
+                } else {
+                    for d in devs {
+                        println!("- [{}] {} ({})", d.kind, d.name, d.detail);
+                    }
+                }
+            }
+        },
         Commands::Voice { action } => match action {
             VoiceAction::Status => {
                 let st = voice::check_voice_status();
                 println!(
-                    "Whisper STT ({}): {}\nPiper TTS ({}): {}\nNote: {}",
+                    "Whisper STT ({}): {} (models: {})\nPiper TTS ({}): {} (models: {})\nNote: {}",
                     st.whisper_dir,
                     if st.whisper_ready { "READY" } else { "NOT INSTALLED" },
+                    st.whisper_models.len(),
                     st.piper_dir,
                     if st.piper_ready { "READY" } else { "NOT INSTALLED" },
+                    st.piper_models.len(),
                     st.note
                 );
             }
+            VoiceAction::Transcribe { wav, model } => {
+                let txt = voice::transcribe_wav(&wav, model.as_deref())?;
+                println!("{}", txt);
+            }
+            VoiceAction::Speak {
+                out,
+                model,
+                play,
+                text,
+            } => {
+                let phrase = text.join(" ");
+                let saved = voice::synthesize_speech(&phrase, &out, model.as_deref())?;
+                println!("Saved synthesized WAV to {}", saved.display());
+                if play {
+                    voice::play_wav(&saved)?;
+                }
+            }
+            VoiceAction::Listen { secs, model } => {
+                println!("Listening via microphone for {}s...", secs.clamp(1, 20));
+                let txt = voice::push_to_talk_transcribe(secs, model.as_deref())?;
+                println!("Transcript: {}", txt);
+            }
         },
+        Commands::Organize { dir, reason } => {
+            let rep = organizer::organize_folder(&cfg, &store, &dir, &reason, &prompt_user_confirm)?;
+            println!(
+                "Organized {} file(s) -> batch '{}'",
+                rep.moved_count, rep.batch_id
+            );
+            for s in rep.skipped {
+                println!("  Note: {}", s);
+            }
+        }
+        Commands::OrganizeUndo { batch_id } => {
+            let restored = organizer::undo_organize_batch(&store, &batch_id, &prompt_user_confirm)?;
+            println!("Restored {} file(s) from batch '{}'.", restored, batch_id);
+        }
+        Commands::Clipboard => {
+            let (clean, redactions) = organizer::read_clipboard_redacted()?;
+            println!("Clipboard (redactions={}):\n{}", redactions, clean);
+        }
     }
 
     Ok(())
@@ -1546,6 +1966,11 @@ fn print_agent_output(out: &AgentTurnOutput, verbose: bool) {
         }
     }
     println!("\nE.V.A.> {}", out.answer);
+    if out.route_hint == "cloud_consult" {
+        println!(
+            "[Route] Complex task hint=cloud_consult (use `/consult <profile_id> <question>` or `/research <query>` if needed)."
+        );
+    }
     if verbose {
         let tps = out
             .last_tg_tps

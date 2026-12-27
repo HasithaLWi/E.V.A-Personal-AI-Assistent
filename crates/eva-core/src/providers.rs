@@ -5,7 +5,21 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Builds a `ureq::Agent` configured with Windows SChannel (`native-tls`) so HTTPS requests
+/// to official APIs (OpenAI, Gemini, Anthropic, crates.io, Stack Exchange, Wikipedia, Tavily) work.
+pub fn build_https_agent(connect_secs: u64, read_secs: u64) -> Result<ureq::Agent> {
+    let connector = native_tls::TlsConnector::new()
+        .map_err(|e| anyhow!("Failed to initialize native TLS connector: {}", e))?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(connector))
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
+        .user_agent("EVA-Personal-Assistant/0.3 (local official-API client)")
+        .build())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderRequest {
@@ -136,8 +150,175 @@ pub struct ProfiledHttpProvider {
     pub profile: ProviderProfile,
 }
 
+// --- Windows Credential Manager (native advapi32 FFI; zero extra crates) ---
+
+pub fn cred_target_for(profile_id: &str) -> String {
+    format!("EVA/{}", profile_id.trim())
+}
+
+#[cfg(windows)]
+mod credman {
+    use anyhow::{bail, Result};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FileTime,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut c_void);
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn write_secret(target: &str, user_name: &str, secret: &str) -> Result<()> {
+        let mut target_w = to_wide(target);
+        let mut user_w = to_wide(user_name);
+        let mut bytes = secret.as_bytes().to_vec();
+        if bytes.is_empty() || bytes.len() > 2560 {
+            bail!("API key length must be between 1 and 2560 bytes.");
+        }
+        let cred = CredentialW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target_w.as_mut_ptr(),
+            comment: ptr::null_mut(),
+            last_written: FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            credential_blob_size: bytes.len() as u32,
+            credential_blob: bytes.as_mut_ptr(),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null_mut(),
+            target_alias: ptr::null_mut(),
+            user_name: user_w.as_mut_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("CredWriteW failed for '{}': {}", target, err);
+        }
+        Ok(())
+    }
+
+    pub fn read_secret(target: &str) -> Option<String> {
+        let target_w = to_wide(target);
+        let mut cred_ptr: *mut CredentialW = ptr::null_mut();
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 || cred_ptr.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            if cred.credential_blob.is_null() || cred.credential_blob_size == 0 || cred.credential_blob_size > 2560 {
+                None
+            } else {
+                let slice = std::slice::from_raw_parts(
+                    cred.credential_blob,
+                    cred.credential_blob_size as usize,
+                );
+                String::from_utf8(slice.to_vec()).ok()
+            }
+        };
+        unsafe { CredFree(cred_ptr as *mut c_void) };
+        result.filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn delete_secret(target: &str) -> bool {
+        let target_w = to_wide(target);
+        unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 }
+    }
+}
+
+#[cfg(not(windows))]
+mod credman {
+    use anyhow::{bail, Result};
+    pub fn write_secret(_target: &str, _user_name: &str, _secret: &str) -> Result<()> {
+        bail!("Windows Credential Manager is only available on Windows.");
+    }
+    pub fn read_secret(_target: &str) -> Option<String> {
+        None
+    }
+    pub fn delete_secret(_target: &str) -> bool {
+        false
+    }
+}
+
+pub fn store_provider_key(profile_id: &str, secret: &str) -> Result<()> {
+    let clean_id = profile_id.trim();
+    if clean_id.is_empty() {
+        bail!("Profile id cannot be empty.");
+    }
+    credman::write_secret(&cred_target_for(clean_id), "eva-api-key", secret.trim())
+}
+
+pub fn read_provider_key_from_credman(profile_id: &str) -> Option<String> {
+    credman::read_secret(&cred_target_for(profile_id))
+}
+
+pub fn delete_provider_key(profile_id: &str) -> bool {
+    credman::delete_secret(&cred_target_for(profile_id))
+}
+
+/// Reports where a profile's API key is resolved from without ever returning the secret itself.
+pub fn provider_key_source(profile: &ProviderProfile) -> &'static str {
+    if profile.provider.eq_ignore_ascii_case("local") {
+        return "local";
+    }
+    if read_provider_key_from_credman(&profile.id).is_some() {
+        return "credman";
+    }
+    if !profile.api_key_env.trim().is_empty()
+        && std::env::var(&profile.api_key_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some()
+    {
+        return "env";
+    }
+    "missing"
+}
+
 impl ProfiledHttpProvider {
     fn read_key(&self) -> Option<String> {
+        if let Some(k) = read_provider_key_from_credman(&self.profile.id) {
+            return Some(k);
+        }
         if self.profile.api_key_env.trim().is_empty() {
             return None;
         }
@@ -146,11 +327,8 @@ impl ProfiledHttpProvider {
             .filter(|k| !k.trim().is_empty())
     }
 
-    fn build_agent(&self) -> ureq::Agent {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(90))
-            .build()
+    fn build_agent(&self) -> Result<ureq::Agent> {
+        build_https_agent(10, 90)
     }
 }
 
@@ -173,7 +351,7 @@ impl AIProvider for ProfiledHttpProvider {
     }
 
     fn generate(&self, req: &ProviderRequest) -> Result<ProviderResponse> {
-        let agent = self.build_agent();
+        let agent = self.build_agent()?;
         let kind = self.profile.provider.to_lowercase();
         let base = self.profile.base_url.trim_end_matches('/');
 
@@ -408,6 +586,68 @@ pub fn consult_provider(
     Ok((cid, resp))
 }
 
+pub fn is_failover_error(msg: &str) -> bool {
+    msg.starts_with("RATE_LIMITED")
+        || msg.starts_with("QUOTA_EXHAUSTED")
+        || msg.starts_with("AUTH_REQUIRED")
+}
+
+/// Consults the preferred profile and, if it hits a rate limit / quota / auth failure,
+/// pauses and asks the user via `confirm` before switching to another authorized available profile.
+pub fn consult_with_failover(
+    cfg: &EvaConfig,
+    store: &BrainStore,
+    preferred_profile_id: &str,
+    problem: &str,
+    raw_question: &str,
+    confirm: ConfirmFn<'_>,
+) -> Result<(i64, ProviderResponse)> {
+    let mut tried = vec![preferred_profile_id.to_string()];
+    let mut current_id = preferred_profile_id.to_string();
+
+    loop {
+        match consult_provider(cfg, store, &current_id, problem, raw_question, confirm) {
+            Ok(ok) => return Ok(ok),
+            Err(e) => {
+                let msg = e.to_string();
+                if !is_failover_error(&msg) {
+                    return Err(e);
+                }
+                let next_opt = store
+                    .list_provider_profiles()?
+                    .into_iter()
+                    .find(|p| p.status == "available" && !tried.iter().any(|t| t == &p.id));
+                let Some(next) = next_opt else {
+                    bail!(
+                        "{} No remaining available cloud profiles — fall back to local Qwen3-1.7B or add another authorized profile.",
+                        msg
+                    );
+                };
+                let switch_proposal = ActionProposal {
+                    level: PermissionLevel::L3InstallOrUpdate,
+                    action: "switch_provider".into(),
+                    target: format!("{} ({} / {})", next.id, next.provider, next.model),
+                    details: format!(
+                        "Profile '{}' failed ({}). Switch to '{}'?",
+                        current_id,
+                        msg.lines().next().unwrap_or("limit reached"),
+                        next.id
+                    ),
+                };
+                if !confirm(&switch_proposal) {
+                    bail!(
+                        "{} User declined switching to '{}'. Falling back to local mode.",
+                        msg,
+                        next.id
+                    );
+                }
+                tried.push(next.id.clone());
+                current_id = next.id;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +667,29 @@ mod tests {
     fn router_sends_os_tasks_local_and_complex_arch_to_cloud() {
         assert_eq!(recommend_route("Check C drive disk space"), "local");
         assert_eq!(recommend_route("Design architecture for distributed cache"), "cloud_consult");
+    }
+
+    #[test]
+    fn failover_classifier_matches_limit_errors() {
+        assert!(is_failover_error("RATE_LIMITED: HTTP 429"));
+        assert!(is_failover_error("QUOTA_EXHAUSTED: HTTP 402"));
+        assert!(is_failover_error("AUTH_REQUIRED: HTTP 401"));
+        assert!(!is_failover_error("External consultation cancelled by user."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credman_roundtrip_writes_reads_and_deletes() {
+        let id = format!("_eva_unit_test_{}", std::process::id());
+        let target = cred_target_for(&id);
+        let _ = credman::delete_secret(&target);
+        assert!(read_provider_key_from_credman(&id).is_none());
+        store_provider_key(&id, "test-secret-value-123").unwrap();
+        assert_eq!(
+            read_provider_key_from_credman(&id).as_deref(),
+            Some("test-secret-value-123")
+        );
+        assert!(delete_provider_key(&id));
+        assert!(read_provider_key_from_credman(&id).is_none());
     }
 }

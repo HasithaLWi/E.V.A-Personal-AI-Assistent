@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>E.V.A. Studio Installer</title>
+  <style>
+    :root { --bg: #080c14; --card: #111927; --border: #24324c; --text: #eaf0f8; --muted: #8ea0bb; --accent: #4f9cff; --ok: #34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; border: 1px solid #263859; }
+    .titlebar { height: 42px; background: #0c121e; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; padding: 0 14px; cursor: grab; user-select: none; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
+    .orb { width: 14px; height: 14px; border-radius: 50%; background: radial-gradient(circle at 32% 32%, #9fd0ff, #3b82f6); box-shadow: 0 0 10px rgba(79,156,255,0.85); }
+    .win-btns button { background: transparent; border: none; color: var(--muted); font-size: 14px; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
+    .win-btns button:hover { background: #1e293b; color: #fff; }
+    .body { flex: 1; padding: 22px 26px; display: flex; flex-direction: column; justify-content: space-between; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; font-size: 13px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .row:last-child { border-bottom: none; }
+    input[type="text"] { width: 100%; background: #090d14; border: 1px solid var(--border); color: var(--text); padding: 9px 11px; border-radius: 8px; font-size: 13px; margin-top: 6px; }
+    .checks { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--muted); }
+    .badge { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .ok { background: #064e3b; color: var(--ok); }
+    .warn { background: #422006; color: #fbbf24; }
+    .footer { display: flex; justify-content: space-between; align-items: center; padding-top: 12px; border-top: 1px solid var(--border); }
+    button.act { background: #1d4ed8; border: 1px solid #3b82f6; color: #fff; border-radius: 8px; padding: 9px 18px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.sec { background: #172133; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 9px 16px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    .step { display: none; }
+    .step.active { display: block; }
+    .progress { height: 8px; background: #182234; border-radius: 99px; overflow: hidden; margin-top: 12px; }
+    .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #34d399); transition: width 0.35s ease; }
+  </style>
+</head>
+<body>
+  <div class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region><div class="orb"></div> E.V.A. Studio Installer v0.4.0</div>
+    <div class="win-btns">
+      <button onclick="win.minimize()">—</button>
+      <button onclick="win.close()">×</button>
+    </div>
+  </div>
+  <div class="body">
+    <div>
+      <div class="step active" id="step-1">
+        <h1>Install E.V.A. Studio on D:</h1>
+        <div class="sub">Zero C: drive bloat — installs binaries, shortcuts, and data roots strictly where you choose.</div>
+        <div class="card">
+          <strong>Install Folder</strong>
+          <input type="text" id="installDir" value="D:\PersonalAI\App" />
+          <div id="driveBars" style="margin-top:10px"></div>
+        </div>
+        <div class="card checks">
+          <label><input type="checkbox" id="chkDesktop" checked /> Create Desktop shortcut (<code>E.V.A. Studio</code>)</label>
+          <label><input type="checkbox" id="chkStartMenu" checked /> Create Start Menu entry &amp; per-user Windows Uninstall entry</label>
+          <label><input type="checkbox" id="chkDirs" checked /> Initialize <code>D:\PersonalAI</code> workspace folders cleanly</label>
+        </div>
+      </div>
+
+      <div class="step" id="step-2">
+        <h1>Local AI &amp; Voice Check</h1>
+        <div class="sub">Existing runtimes &amp; models on D:\PersonalAI are detected and reused automatically.</div>
+        <div class="card" id="envChecks">Checking D:\PersonalAI...</div>
+      </div>
+
+      <div class="step" id="step-3">
+        <h1 id="doneTitle">Installing E.V.A. Studio...</h1>
+        <div class="sub" id="doneSub">Extracting binaries and creating shortcuts...</div>
+        <div class="card">
+          <div class="progress"><div class="progress-bar" id="pbar"></div></div>
+          <div id="installLog" style="margin-top:12px;font-family:Consolas,monospace;font-size:12px;color:#93c5fd;">Preparing...</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span id="statusTxt" style="color:#8ea0bb;font-size:12px;">Zero Admin UAC required</span>
+      <div style="display:flex;gap:8px">
+        <button class="sec" id="btnBack" style="display:none" onclick="goStep(1)">Back</button>
+        <button class="act" id="btnNext" onclick="nextClick()">Continue</button>
+      </div>
+    </div>
+  </div>
+<script>
+  const invoke = window.__TAURI__.core.invoke;
+  const win = window.__TAURI__.window.getCurrentWindow();
+  let curStep = 1, envData = null;
+
+  function esc(s){return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));}
+
+  async function init() {
+    envData = await invoke("inspect_environment");
+    document.getElementById("installDir").value = envData.default_install_dir;
+    document.getElementById("driveBars").innerHTML = envData.drives.map(d =>
+      `<div class="row"><span>${esc(d.mount)}</span><span class="badge ${d.free_gb < 12 ? "warn" : "ok"}">${d.free_gb} GB free / ${d.total_gb} GB</span></div>`
+    ).join("");
+    const yn = (b, okTxt, missTxt) => `<span class="badge ${b ? "ok" : "warn"}">${b ? okTxt : missTxt}</span>`;
+    document.getElementById("envChecks").innerHTML = [
+      `<div class="row"><span>llama.cpp Vulkan Runtime</span>${yn(envData.has_vulkan_runtime, "Detected (Reused)", "Missing — add to D:\\PersonalAI\\Runtime")}</div>`,
+      `<div class="row"><span>Qwen3-1.7B GGUF Model</span>${yn(envData.has_qwen_model, "Detected (Reused)", "Missing — add to D:\\PersonalAI\\Models")}</div>`,
+      `<div class="row"><span>Whisper STT &amp; Piper TTS</span>${yn(envData.has_whisper && envData.has_piper, "Ready", "Optional")}</div>`,
+      `<div class="row"><span>Embedded Release Archive</span>${yn(envData.payload_embedded, "Bundled", "Local Dev Copy Mode")}</div>`
+    ].join("");
+  }
+
+  function goStep(n) {
+    curStep = n;
+    document.querySelectorAll(".step").forEach(s => s.classList.remove("active"));
+    document.getElementById(`step-${n}`).classList.add("active");
+    document.getElementById("btnBack").style.display = n === 2 ? "inline-block" : "none";
+    document.getElementById("btnNext").textContent = n === 1 ? "Continue" : n === 2 ? "Install Now" : "Launch E.V.A. Studio";
+  }
+
+  async function nextClick() {
+    if (curStep === 1) { goStep(2); return; }
+    if (curStep === 2) {
+      goStep(3);
+      const btn = document.getElementById("btnNext");
+      btn.disabled = true;
+      document.getElementById("pbar").style.width = "45%";
+      try {
+        const res = await invoke("run_install", {
+          installDir: document.getElementById("installDir").value,
+          createDesktop: document.getElementById("chkDesktop").checked,
+          createStartMenu: document.getElementById("chkStartMenu").checked,
+          initDataDirs: document.getElementById("chkDirs").checked,
+        });
+        document.getElementById("pbar").style.width = "100%";
+        document.getElementById("doneTitle").textContent = "E.V.A. Studio Installed!";
+        document.getElementById("doneSub").textContent = res.message;
+        document.getElementById("installLog").textContent =
+          `Files: ${(res.installed_files || []).join(", ")} | Desktop: ${res.desktop_shortcut} | Start Menu: ${res.start_menu_shortcut} | Uninstall Entry: ${res.registry_registered}`;
+        btn.disabled = false;
+      } catch (e) {
+        document.getElementById("doneTitle").textContent = "Install Failed";
+        document.getElementById("installLog").textContent = String(e);
+        document.getElementById("btnBack").style.display = "inline-block";
+      }
+      return;
+    }
+    if (curStep === 3) {
+      await invoke("launch_app", { installDir: document.getElementById("installDir").value });
+    }
+  }
+
+  init();
+</script>
+</body>
+</html>

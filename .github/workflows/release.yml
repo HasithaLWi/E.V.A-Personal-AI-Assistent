@@ -1,0 +1,95 @@
+name: Manual Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0)"
+        required: true
+        default: "v0.4.0"
+        type: string
+      draft:
+        description: "Create as draft release"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  release-windows:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo builds
+        uses: swatinem/rust-cache@v2
+
+      - name: Run Core & Installer unit tests
+        run: |
+          cargo test --workspace
+          cargo test --manifest-path installer/src-tauri/Cargo.toml
+
+      - name: Build CLI & Daemon (release)
+        run: cargo build --release --workspace
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build E.V.A. Centralized Studio + Branded NSIS fallback
+        run: |
+          cd desktop-shell/src-tauri
+          cargo tauri build
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\desktop-shell\src-tauri\target
+
+      - name: Package Portable ZIP and Build Custom E.V.A-Setup.exe
+        shell: pwsh
+        run: |
+          $stage = "${{ github.workspace }}\release-assets"
+          $portable = "${{ github.workspace }}\portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage, $portable | Out-Null
+
+          Copy-Item "desktop-shell\src-tauri\target\release\eva-desktop.exe" "$portable\E.V.A.exe"
+          Copy-Item "target\release\eva.exe" "$portable\eva.exe"
+          Copy-Item "target\release\eva-daemon.exe" "$portable\eva-daemon.exe"
+          Copy-Item -Recurse "training-worker" "$portable\training-worker"
+          Copy-Item "start-brain.cmd" "$portable\start-brain.cmd"
+
+          $zipPath = "$stage\E.V.A-Portable-Windows-x64.zip"
+          Compress-Archive -Path "$portable\*" -DestinationPath $zipPath -Force
+
+          New-Item -ItemType Directory -Force -Path "installer\src-tauri\payload" | Out-Null
+          Copy-Item $zipPath "installer\src-tauri\payload\eva-payload.zip" -Force
+
+          $env:CARGO_TARGET_DIR = "${{ github.workspace }}\installer\src-tauri\target"
+          cargo build --release --manifest-path installer\src-tauri\Cargo.toml
+          Copy-Item "installer\src-tauri\target\release\eva-setup.exe" "$stage\E.V.A-Setup.exe"
+
+          Get-ChildItem "desktop-shell\src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "$stage\$($_.Name)"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: "E.V.A. Studio ${{ inputs.tag }}"
+          body: "E.V.A. Centralized Desktop Studio, Floating Orb Companion, Portable Bundle, and Custom Windows Installer (${{ inputs.tag }})."
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          files: release-assets\*

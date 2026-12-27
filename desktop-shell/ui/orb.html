@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>E.V.A. Orb</title>
+  <style>
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent;
+      display: flex; align-items: center; justify-content: center; user-select: none;
+    }
+    .orb {
+      width: 56px; height: 56px; border-radius: 50%; cursor: grab;
+      background: radial-gradient(circle at 32% 32%, #a5d8ff, #3b82f6 58%, #0f172a 100%);
+      border: 2px solid rgba(147, 197, 253, 0.85);
+      box-shadow: 0 4px 14px rgba(59, 130, 246, 0.55);
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-family: "Segoe UI", sans-serif; font-weight: 800; font-size: 13px; letter-spacing: 0.6px;
+      transition: transform 0.15s ease;
+    }
+    .orb:hover { transform: scale(1.06); }
+  </style>
+</head>
+<body>
+  <div class="orb" id="orbBtn" title="Click: Quick HUD | Drag: Move | Double-Click: Full Studio (Alt+Shift+Space)">EVA</div>
+  <script>
+    const win = window.__TAURI__.window.getCurrentWindow();
+    const invoke = window.__TAURI__.core.invoke;
+    const btn = document.getElementById("orbBtn");
+    let downPt = null;
+    btn.addEventListener("mousedown", e => {
+      downPt = { x: e.screenX, y: e.screenY };
+      if (e.button === 0 && e.detail === 1) {
+        setTimeout(() => {}, 0);
+      }
+      if (e.buttons === 1) win.startDragging().catch(() => {});
+    });
+    btn.addEventListener("click", () => invoke("toggle_hud_from_orb"));
+    btn.addEventListener("dblclick", () => invoke("open_full_studio"));
+  </script>
+</body>
+</html>

@@ -31,6 +31,23 @@ pub struct TestRunResult {
     pub output_preview: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GitDiffReport {
+    pub staged: bool,
+    pub stat: String,
+    pub redacted_diff: String,
+    pub redactions: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectAdviceCheck {
+    pub project_type: String,
+    pub manifests: Vec<String>,
+    pub warnings: Vec<String>,
+    pub compatible_notes: Vec<String>,
+}
+
 fn should_skip_dir(name: &str) -> bool {
     matches!(
         name,
@@ -288,6 +305,122 @@ pub fn run_project_tests(
     })
 }
 
+/// Captures `git diff --stat` and a secret-redacted diff patch (excluding `.env`, `.key`, `.pem`).
+pub fn git_diff_summary(repo_path: &Path, staged: bool) -> Result<GitDiffReport> {
+    if !repo_path.is_dir() {
+        bail!("Repository path does not exist: {}", repo_path.display());
+    }
+    let mut stat_args = vec!["-C", "", "diff", "--stat"];
+    let repo_str = repo_path.to_string_lossy().to_string();
+    stat_args[1] = &repo_str;
+    if staged {
+        stat_args.push("--cached");
+    }
+    stat_args.extend(["--", ".", ":(exclude).env*", ":(exclude)*.key", ":(exclude)*.pem"]);
+
+    let stat_out = Command::new("git").args(&stat_args).output()?;
+    if !stat_out.status.success() {
+        bail!(
+            "git diff --stat failed: {}",
+            String::from_utf8_lossy(&stat_out.stderr).trim()
+        );
+    }
+
+    let mut diff_args = vec!["-C", &repo_str, "diff"];
+    if staged {
+        diff_args.push("--cached");
+    }
+    diff_args.extend(["--", ".", ":(exclude).env*", ":(exclude)*.key", ":(exclude)*.pem"]);
+    let diff_out = Command::new("git").args(&diff_args).output()?;
+    let raw_diff = String::from_utf8_lossy(&diff_out.stdout).to_string();
+    let (clean, redactions) = redact_sensitive_text(&raw_diff);
+    let max_chars = 8000usize;
+    let truncated = clean.chars().count() > max_chars;
+    let redacted_diff: String = clean.chars().take(max_chars).collect();
+
+    Ok(GitDiffReport {
+        staged,
+        stat: String::from_utf8_lossy(&stat_out.stdout).trim().to_string(),
+        redacted_diff,
+        redactions,
+        truncated,
+    })
+}
+
+/// Compares external AI advice against the local project stack & safety boundaries
+/// so mismatched commands or destructive suggestions are flagged before you apply them.
+pub fn compare_advice_with_project(project_path: &Path, advice: &str) -> Result<ProjectAdviceCheck> {
+    let scan = scan_project(project_path)?;
+    let lower = advice.to_lowercase();
+    let mut warnings = Vec::new();
+    let mut compatible_notes = Vec::new();
+
+    if ["rm -rf", "format ", "del /s /q", "rmdir /s /q", "reg delete"]
+        .iter()
+        .any(|d| lower.contains(d))
+    {
+        warnings.push("Advice mentions destructive shell/delete commands — reject and use Quarantine or Git worktree instead.".into());
+    }
+
+    match scan.project_type.as_str() {
+        "Rust" => {
+            if lower.contains("cargo ") {
+                compatible_notes.push("Matches Rust project (uses `cargo`).".into());
+            }
+            if lower.contains("npm install") || lower.contains("pip install") || lower.contains("mvn ") {
+                warnings.push("Advice mentions non-Rust package/build commands (npm/pip/mvn) for a Rust project.".into());
+            }
+        }
+        "Java" => {
+            if lower.contains("mvn ") || lower.contains("gradle") {
+                compatible_notes.push("Matches Java project (uses Maven/Gradle).".into());
+            }
+            if lower.contains("cargo ") || lower.contains("pip install") {
+                warnings.push("Advice mentions Rust/Python commands for a Java project.".into());
+            }
+        }
+        "Python" => {
+            if lower.contains("pip ") || lower.contains("pytest") {
+                compatible_notes.push("Matches Python project (uses pip/pytest).".into());
+            }
+            if lower.contains("cargo ") || lower.contains("mvn ") {
+                warnings.push("Advice mentions Rust/Java commands for a Python project.".into());
+            }
+        }
+        "Node/JS" => {
+            if lower.contains("npm ") || lower.contains("pnpm ") || lower.contains("yarn ") {
+                compatible_notes.push("Matches Node/JS project.".into());
+            }
+            if lower.contains("cargo ") || lower.contains("mvn ") {
+                warnings.push("Advice mentions Rust/Java commands for a Node/JS project.".into());
+            }
+        }
+        _ => {}
+    }
+
+    if lower.contains("sudo ") || lower.contains("chmod ") {
+        warnings.push("Advice assumes Linux/POSIX commands (`sudo`/`chmod`); adapt for Windows.".into());
+    }
+
+    if lower.contains("openai_api_key=") || lower.contains("sk-") {
+        warnings.push("Advice appears to contain an inline secret or key example — never commit or store plaintext keys in SQLite.".into());
+    }
+
+    if warnings.is_empty() && compatible_notes.is_empty() {
+        compatible_notes.push(format!(
+            "No stack conflicts detected against {} project ({:?}).",
+            scan.project_type, scan.key_manifests
+        ));
+    }
+
+    Ok(ProjectAdviceCheck {
+        project_type: scan.project_type,
+        manifests: scan.key_manifests,
+        warnings,
+        compatible_notes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +452,24 @@ mod tests {
         let snippets = collect_code_context(&dir, "auth_login", 4000).unwrap();
         assert_eq!(snippets.len(), 1);
         assert_eq!(snippets[0].file, "src/main.rs");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advice_comparator_flags_stack_mismatch_and_unsafe_commands() {
+        let dir = std::env::temp_dir().join(format!("eva_cmp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"").unwrap();
+
+        let check = compare_advice_with_project(
+            &dir,
+            "Try running sudo rm -rf target && npm install foo",
+        )
+        .unwrap();
+        assert_eq!(check.project_type, "Rust");
+        assert!(check.warnings.len() >= 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

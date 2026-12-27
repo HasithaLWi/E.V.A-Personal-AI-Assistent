@@ -101,6 +101,58 @@ pub fn observe_turn(store: &BrainStore, user_text: &str) -> Vec<i64> {
         }
     }
 
+    // Pattern 4: "my name is <X>" / "call me <X>"
+    for prefix in ["my name is ", "call me "] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = user_text[pos + prefix.len()..].trim();
+            let candidate = rest
+                .split(['.', ',', '\n', '!', '?'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !candidate.is_empty() && candidate.len() <= 40 && candidate.split_whitespace().count() <= 3 {
+                if let Ok(id) = store.upsert_world_fact(
+                    "owner",
+                    "user",
+                    "name",
+                    candidate,
+                    "observed_statement",
+                    0.90,
+                    "inferred_pending",
+                ) {
+                    created_ids.push(id);
+                }
+                break;
+            }
+        }
+    }
+
+    // Pattern 5: "my project is <X>" / "i work on <X>" / "working on <X>"
+    for prefix in ["my project is ", "i work on ", "i am working on "] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = user_text[pos + prefix.len()..].trim();
+            let candidate = rest
+                .split(['.', ',', '\n', '!'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !candidate.is_empty() && candidate.len() <= 48 && candidate.split_whitespace().count() <= 4 {
+                if let Ok(id) = store.upsert_world_fact(
+                    "project",
+                    candidate,
+                    "status",
+                    "active",
+                    "observed_statement",
+                    0.82,
+                    "inferred_pending",
+                ) {
+                    created_ids.push(id);
+                }
+                break;
+            }
+        }
+    }
+
     created_ids
 }
 
@@ -212,15 +264,15 @@ mod tests {
         let store = BrainStore::open_in_memory().unwrap();
         let ids = observe_turn(
             &store,
-            "Never close IntelliJ IDEA automatically. Also ETec uses MySQL.",
+            "My name is Hasitha. Never close IntelliJ IDEA automatically. Also ETec uses MySQL.",
         );
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), 3);
 
         let verified = store.list_world_facts(true).unwrap();
         assert_eq!(verified.len(), 0);
 
         let all = store.list_world_facts(false).unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         assert_eq!(all[0].approval_status, "inferred_pending");
 
         // Explicit user approval promotes it

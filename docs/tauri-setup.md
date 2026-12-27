@@ -1,28 +1,16 @@
-# Tauri 2 Desktop Wrapper Blueprint (Optional — Keeps `C:` Clean)
+# Tauri 2 Desktop Wrapper (Standalone — Keeps `C:` Clean)
 
-Right now E.V.A. ships a **zero-bloat embedded web dashboard** via `eva-daemon` (`http://127.0.0.1:18081`) with zero `node_modules` or WebView2 build overhead.
+Right now E.V.A. ships a **full embedded web Guardian + Chat + Feedback + Models dashboard** via `eva-daemon` (`http://127.0.0.1:18081`) with zero `node_modules` or WebView2 build overhead.
 
-When you want a native Windows system-tray / desktop window using **Tauri 2**, keep `CARGO_HOME`, `TEMP`, and `target` on `D:`/`E:` (never `C:`):
+A standalone Tauri 2 shell scaffold is placed in [desktop-shell/src-tauri/](file:///e:/E.V.A/desktop-shell/src-tauri/tauri.conf.json), intentionally **excluded** from the root [Cargo.toml](file:///e:/E.V.A/Cargo.toml) workspace so regular `eva.cmd` builds never bloat `C:`.
 
-```json
-{
-  "productName": "E.V.A.",
-  "version": "0.3.0",
-  "identifier": "local.eva.guardian",
-  "build": {
-    "frontendDist": "http://127.0.0.1:18081"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "E.V.A. — Evolving Virtual Assistant",
-        "width": 1180,
-        "height": 780,
-        "resizable": true
-      }
-    ]
-  }
-}
+When you have space / want a native desktop window:
+```cmd
+set CARGO_HOME=D:\PersonalAI\Cache\cargo
+set CARGO_TARGET_DIR=D:\PersonalAI\Cache\tauri-target
+set TEMP=D:\PersonalAI\Cache\temp
+set TMP=D:\PersonalAI\Cache\temp
+cd /d e:\E.V.A\desktop-shell\src-tauri
+cargo build --release
 ```
-
-Or link `eva-core = { path = "../crates/eva-core" }` directly inside `src-tauri/Cargo.toml` to expose Tauri IPC commands without needing HTTP.
+Make sure `eva-daemon.exe` is running on `http://127.0.0.1:18081` so the window loads the live dashboard immediately.

@@ -1,0 +1,42 @@
+[package]
+name = "eva-desktop"
+version = "0.4.0"
+edition = "2021"
+description = "E.V.A. Centralized Desktop Studio & Floating Companion (Tauri v2 + eva-core)"
+
+# Kept intentionally OUTSIDE root Cargo.toml workspace so eva.cmd CLI/daemon
+# builds stay fast and target-dir lives strictly on D:\PersonalAI\Cache.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+eva-core = { path = "../../crates/eva-core" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.33"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

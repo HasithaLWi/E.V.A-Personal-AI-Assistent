@@ -8,6 +8,7 @@
     :root {
       --bg: #0b0f17;
       --panel: #131a27;
+      --panel-alt: #0f1622;
       --border: #233047;
       --text: #e6edf7;
       --muted: #8ea0bb;
@@ -28,14 +29,41 @@
     }
     h1 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
     .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .controls { display: flex; gap: 10px; align-items: center; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     button {
       border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px;
       font-weight: 600; cursor: pointer; background: var(--panel); color: var(--text);
     }
+    button:hover { border-color: var(--accent); }
     button.stop { background: #471c22; border-color: var(--danger); color: #ffd4d4; }
     button.resume { background: #12382c; border-color: var(--ok); color: #d3ffef; }
-    button.sm { padding: 4px 10px; font-size: 12px; }
+    button.primary { background: #1b3559; border-color: var(--accent); color: #dbeafe; }
+    button.sm { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+    .chat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; margin-bottom: 16px;
+    }
+    .chat-head {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;
+    }
+    .chat-head h2 {
+      margin: 0; font-size: 14px; color: var(--accent);
+      text-transform: uppercase; letter-spacing: 0.6px;
+    }
+    .chat-log {
+      max-height: 290px; overflow-y: auto; background: var(--panel-alt);
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .msg { padding: 8px 10px; border-radius: 8px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; }
+    .msg.user { background: #1a2a42; align-self: flex-end; max-width: 85%; }
+    .msg.assistant { background: #162030; border: 1px solid var(--border); align-self: flex-start; max-width: 92%; }
+    .msg-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+    .chat-form { display: flex; gap: 8px; }
+    .chat-form input[type="text"] {
+      flex: 1; background: var(--panel-alt); border: 1px solid var(--border);
+      color: var(--text); border-radius: 8px; padding: 9px 12px; font-size: 13px;
+    }
     .grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
       gap: 14px;
@@ -47,6 +75,7 @@
     .card h2 {
       margin: 0 0 10px 0; font-size: 14px; color: var(--accent);
       text-transform: uppercase; letter-spacing: 0.6px;
+      display: flex; justify-content: space-between; align-items: center;
     }
     .badge {
       display: inline-block; padding: 2px 8px; border-radius: 999px;
@@ -58,10 +87,11 @@
     ul { list-style: none; padding: 0; margin: 0; }
     li {
       padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05);
-      font-size: 13px; display: flex; justify-content: space-between; gap: 8px;
+      font-size: 13px; display: flex; justify-content: space-between; gap: 8px; align-items: center;
     }
     li:last-child { border-bottom: none; }
     .mono { font-family: Consolas, monospace; font-size: 12px; color: var(--muted); }
+    .status-note { font-size: 12px; color: var(--muted); margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -79,6 +109,22 @@
     </div>
   </header>
 
+  <section class="chat-card">
+    <div class="chat-head">
+      <h2>Chat with E.V.A. <span class="mono" id="convLabel"></span></h2>
+      <div class="controls">
+        <label class="mono"><input type="checkbox" id="thinkToggle" /> Think</label>
+        <button class="sm" onclick="newChat()">New Chat</button>
+      </div>
+    </div>
+    <div class="chat-log" id="chatLog"><div class="mono">Loading active conversation...</div></div>
+    <form class="chat-form" onsubmit="sendChat(event)">
+      <input type="text" id="chatInput" placeholder="Ask E.V.A. (read-only tools run automatically; Level 2+ mutations stay safely blocked for CLI Y/N approval)" />
+      <button type="submit" class="primary" id="chatSendBtn">Send</button>
+    </form>
+    <div class="status-note" id="chatStatus"></div>
+  </section>
+
   <div class="grid">
     <div class="card"><h2>Drives &amp; RAM</h2><ul id="drives"></ul></div>
     <div class="card"><h2>Brain &amp; Memory Stats</h2><ul id="stats"></ul></div>
@@ -88,14 +134,25 @@
     <div class="card"><h2>Quarantine Batches</h2><ul id="quarantine"></ul></div>
     <div class="card"><h2>Work Sessions</h2><ul id="sessions"></ul></div>
     <div class="card"><h2>External Consultations</h2><ul id="consultations"></ul></div>
+    <div class="card">
+      <h2>Models &amp; Cloud QLoRA <button class="sm primary" onclick="exportTraining()">Export JSONL</button></h2>
+      <ul id="models"></ul>
+      <div class="status-note" id="modelStatus"></div>
+    </div>
   </div>
 
   <script>
     let globalStop = false;
+    let activeConvId = null;
+    let lastUserPrompt = "";
 
     async function jget(url) {
       const r = await fetch(url);
       return await r.json();
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
     }
 
     async function toggleStop() {
@@ -118,8 +175,167 @@
       await refreshAll();
     }
 
-    function esc(s) {
-      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    async function activateModel(version) {
+      const r = await fetch("/api/models/activate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version })
+      });
+      const data = await r.json();
+      document.getElementById("modelStatus").textContent = data.activated
+        ? `Activated ${data.activated} (restart start-brain.cmd to load --lora).`
+        : (data.error || "Activation failed");
+      await refreshAll();
+    }
+
+    async function exportTraining() {
+      const r = await fetch("/api/training/export", { method: "POST" });
+      const data = await r.json();
+      document.getElementById("modelStatus").textContent =
+        `Exported ${data.exported} approved example(s) -> ${data.path}`;
+      await refreshAll();
+    }
+
+    async function sendFeedback(rating, promptText) {
+      let correction = null;
+      if (rating === "bad") {
+        correction = window.prompt("What should E.V.A. have done instead?");
+        if (correction === null) return;
+      }
+      const r = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversation_id: activeConvId,
+          prompt: promptText || lastUserPrompt || "dashboard reply",
+          rating,
+          correction
+        })
+      });
+      const data = await r.json();
+      document.getElementById("chatStatus").textContent =
+        `Feedback #${data.feedback_id} saved (training_id=${data.training_example_id ?? "none"}).`;
+      await refreshAll();
+    }
+
+    function appendChatBubble(role, text, metaHtml = "") {
+      const log = document.getElementById("chatLog");
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.innerHTML = `${esc(text)}${metaHtml}`;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function loadChatHistory() {
+      const data = await jget("/api/chat/history");
+      activeConvId = data.conversation_id;
+      document.getElementById("convLabel").textContent = `(conv #${data.conversation_id})`;
+      const log = document.getElementById("chatLog");
+      log.innerHTML = "";
+      if (!data.messages.length) {
+        log.innerHTML = `<div class="mono">No messages yet in this session.</div>`;
+        return;
+      }
+      let prevUser = "";
+      for (const m of data.messages) {
+        if (m.role === "user") {
+          prevUser = m.content;
+          lastUserPrompt = m.content;
+          appendChatBubble("user", m.content);
+        } else {
+          const encoded = esc(prevUser);
+          const meta = `<div class="msg-meta">
+            ${m.tool_summary ? `<span class="mono">tools: ${esc(m.tool_summary)}</span>` : ""}
+            <button class="sm resume" data-prompt="${encoded}" onclick="sendFeedback('good', this.dataset.prompt)">👍</button>
+            <button class="sm stop" data-prompt="${encoded}" onclick="sendFeedback('bad', this.dataset.prompt)">👎</button>
+          </div>`;
+          appendChatBubble("assistant", m.content, meta);
+        }
+      }
+    }
+
+    async function newChat() {
+      await fetch("/api/chat/new", { method: "POST" });
+      await loadChatHistory();
+    }
+
+    async function resolvePendingAction(proposalId, approve, containerEl) {
+      const r = await fetch("/api/actions/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposal_id: proposalId, approve })
+      });
+      const data = await r.json();
+      if (containerEl) {
+        containerEl.innerHTML = `<span class="badge ${approve ? "ok" : "warn"}">${esc(data.message || data.error || "Resolved")}</span>`;
+      }
+      await refreshAll();
+    }
+
+    async function sendChat(ev) {
+      ev.preventDefault();
+      const input = document.getElementById("chatInput");
+      const btn = document.getElementById("chatSendBtn");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      btn.disabled = true;
+      lastUserPrompt = text;
+      const log = document.getElementById("chatLog");
+      if (log.firstChild && log.firstChild.classList && log.firstChild.classList.contains("mono")) {
+        log.innerHTML = "";
+      }
+      appendChatBubble("user", text);
+      document.getElementById("chatStatus").textContent = "Thinking...";
+      try {
+        const r = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text,
+            think: document.getElementById("thinkToggle").checked
+          })
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          document.getElementById("chatStatus").textContent = `Error: ${data.error || r.status}`;
+        } else {
+          const encPrompt = esc(text);
+          const badges = [];
+          if (data.route_hint === "cloud_consult") {
+            badges.push(`<span class="badge warn">hint: cloud_consult</span>`);
+          }
+          if (data.tool_trace && data.tool_trace.length) {
+            badges.push(`<span class="mono">${esc(data.tool_trace.join(" • "))}</span>`);
+          }
+          let pendingHtml = "";
+          if (data.pending_actions && data.pending_actions.length) {
+            pendingHtml = data.pending_actions.map(p =>
+              `<div class="msg-meta" data-pid="${esc(p.proposal_id)}">
+                <span class="badge warn">Level ${p.level}: ${esc(p.action)} → ${esc(p.target)}</span>
+                <span class="mono">${esc(p.details)}</span>
+                <button class="sm resume" onclick="resolvePendingAction('${esc(p.proposal_id)}', true, this.parentElement)">Approve</button>
+                <button class="sm stop" onclick="resolvePendingAction('${esc(p.proposal_id)}', false, this.parentElement)">Deny</button>
+              </div>`
+            ).join("");
+          }
+          const meta = `${pendingHtml}<div class="msg-meta">
+            ${badges.join(" ")}
+            <button class="sm resume" data-prompt="${encPrompt}" onclick="sendFeedback('good', this.dataset.prompt)">👍</button>
+            <button class="sm stop" data-prompt="${encPrompt}" onclick="sendFeedback('bad', this.dataset.prompt)">👎</button>
+          </div>`;
+          appendChatBubble("assistant", data.answer, meta);
+          const sp = data.speed_tps ? `${data.speed_tps.toFixed(1)} t/s` : "-";
+          document.getElementById("chatStatus").textContent = `Reply ready (${sp}).`;
+          await refreshAll();
+        }
+      } catch (err) {
+        document.getElementById("chatStatus").textContent = `Request failed: ${err}`;
+      } finally {
+        btn.disabled = false;
+        input.focus();
+      }
     }
 
     async function refreshAll() {
@@ -188,9 +404,20 @@
       document.getElementById("consultations").innerHTML = cs.length
         ? cs.slice(0, 6).map(x => `<li><span>#${x.id} ${esc(x.problem)}</span><span class="mono">${esc(x.provider_profile)}</span></li>`).join("")
         : `<li><span class="mono">No external consultations yet.</span></li>`;
+
+      const md = await jget("/api/models");
+      document.getElementById("models").innerHTML = md.models.length
+        ? md.models.map(m => {
+            const act = m.status === "active"
+              ? `<span class="badge ok">active</span>`
+              : `<button class="sm" onclick="activateModel('${esc(m.version)}')">Activate</button>`;
+            return `<li><span>${esc(m.version)} <span class="mono">(score=${m.eval_score})</span></span>${act}</li>`;
+          }).join("")
+        : `<li><span class="mono">No LoRA adapters registered yet.</span></li>`;
     }
 
     refreshAll();
+    loadChatHistory();
     setInterval(refreshAll, 15000);
   </script>
 </body>
