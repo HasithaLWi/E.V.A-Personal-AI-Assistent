@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Least-privilege capabilities for E.V.A. Studio, Floating Orb, HUD, and Sticky Captures",
-  "windows": ["main", "orb", "hud", "sticky-*", "tool-*"],
+  "windows": ["main", "orb", "hud", "sticky-*", "tool-scratchpad", "tool-timer"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

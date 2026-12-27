@@ -27,15 +27,33 @@
     const invoke = window.__TAURI__.core.invoke;
     const btn = document.getElementById("orbBtn");
     let downPt = null;
+    let dragging = false;
+    let clickTimer = null;
+
     btn.addEventListener("mousedown", e => {
+      if (e.button !== 0) return;
       downPt = { x: e.screenX, y: e.screenY };
-      if (e.button === 0 && e.detail === 1) {
-        setTimeout(() => {}, 0);
-      }
-      if (e.buttons === 1) win.startDragging().catch(() => {});
+      dragging = false;
     });
-    btn.addEventListener("click", () => invoke("toggle_hud_from_orb"));
-    btn.addEventListener("dblclick", () => invoke("open_full_studio"));
+    btn.addEventListener("mousemove", e => {
+      if (!downPt || dragging || (e.buttons & 1) === 0) return;
+      if (Math.hypot(e.screenX - downPt.x, e.screenY - downPt.y) > 4) {
+        dragging = true;
+        downPt = null;
+        win.startDragging().catch(() => {});
+      }
+    });
+    window.addEventListener("mouseup", () => { downPt = null; });
+    btn.addEventListener("click", () => {
+      if (dragging) { dragging = false; return; }
+      clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => invoke("toggle_hud_from_orb"), 220);
+    });
+    btn.addEventListener("dblclick", () => {
+      clearTimeout(clickTimer);
+      dragging = false;
+      invoke("open_full_studio");
+    });
   </script>
 </body>
 </html>

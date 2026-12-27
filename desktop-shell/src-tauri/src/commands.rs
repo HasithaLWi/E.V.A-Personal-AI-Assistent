@@ -34,6 +34,39 @@ fn open_store(cfg: &EvaConfig) -> Result<BrainStore, String> {
     BrainStore::open(&cfg.db_path).map_err(|e| e.to_string())
 }
 
+pub fn append_studio_log(log_dir: &Path, msg: &str) {
+    let log_path = log_dir.join("studio-error.log");
+    let _ = std::fs::create_dir_all(log_dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "[{}] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            msg
+        );
+    }
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn log_ui_error(state: State<DesktopState>, msg: String) {
+    append_studio_log(&state.config.log_dir, &msg);
+}
+
 #[derive(Debug, Serialize)]
 pub struct VaultEntry {
     pub name: String,
@@ -43,116 +76,169 @@ pub struct VaultEntry {
 }
 
 #[tauri::command]
-pub fn get_studio_status(state: State<DesktopState>) -> Result<Value, String> {
-    let cfg = &state.config;
-    let store = open_store(cfg)?;
-    let brain = {
-        let mut sup = state.supervisor.lock().unwrap();
-        sup.poll_status(cfg)
-    };
-    let protected = store.list_protected_apps().unwrap_or_default();
-    let drives = guardian::get_disk_usage(None);
-    let (ram_total_gb, ram_used_gb, avail_gb, procs) =
-        guardian::get_running_processes("memory", 10, &protected);
-    let stats = store.brain_stats().map_err(|e| e.to_string())?;
-    let (k_docs, k_chunks) = store.knowledge_doc_count().unwrap_or((0, 0));
+pub async fn get_studio_status(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    let sup_arc = std::sync::Arc::clone(&state.supervisor);
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let brain = {
+            let mut sup = sup_arc.lock().unwrap();
+            sup.poll_status(&cfg)
+        };
+        let protected = store.list_protected_apps().unwrap_or_default();
+        let drives = guardian::get_disk_usage(None);
+        let (ram_total_gb, ram_used_gb, avail_gb, procs) =
+            guardian::get_running_processes("memory", 10, &protected);
+        let stats = store.brain_stats().map_err(|e| e.to_string())?;
+        let (k_docs, k_chunks) = store.knowledge_doc_count().unwrap_or((0, 0));
 
-    Ok(json!({
-        "is_tauri": true,
-        "db_path": cfg.db_path.display().to_string(),
-        "llm_url": cfg.llm_base_url,
-        "llm_online": brain.online,
-        "brain_process": brain,
-        "global_stop": store.is_global_stop_active().unwrap_or(false),
-        "ram_used_gb": ram_used_gb,
-        "ram_total_gb": ram_total_gb,
-        "ram_available_gb": avail_gb,
-        "drives": drives,
-        "top_processes": procs,
-        "brain": stats,
-        "knowledge_docs": k_docs,
-        "knowledge_chunks": k_chunks,
-    }))
+        Ok(json!({
+            "is_tauri": true,
+            "db_path": cfg.db_path.display().to_string(),
+            "llm_url": cfg.llm_base_url,
+            "llm_online": brain.online,
+            "brain_process": brain,
+            "global_stop": store.is_global_stop_active().unwrap_or(false),
+            "ram_used_gb": ram_used_gb,
+            "ram_total_gb": ram_total_gb,
+            "ram_available_gb": avail_gb,
+            "drives": drives,
+            "top_processes": procs,
+            "brain": stats,
+            "knowledge_docs": k_docs,
+            "knowledge_chunks": k_chunks,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn start_local_brain(state: State<DesktopState>, mode: String) -> BrainProcessStatus {
-    let mut sup = state.supervisor.lock().unwrap();
-    sup.start_brain(&state.config, &mode)
+pub async fn start_local_brain(
+    state: State<'_, DesktopState>,
+    mode: String,
+) -> Result<BrainProcessStatus, String> {
+    let cfg = state.config.clone();
+    let sup_arc = std::sync::Arc::clone(&state.supervisor);
+    run_blocking(move || {
+        let mut sup = sup_arc.lock().unwrap();
+        Ok(sup.start_brain(&cfg, &mode))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn stop_local_brain(state: State<DesktopState>) -> BrainProcessStatus {
-    let mut sup = state.supervisor.lock().unwrap();
-    sup.stop_brain();
-    sup.poll_status(&state.config)
+pub async fn stop_local_brain(
+    state: State<'_, DesktopState>,
+) -> Result<BrainProcessStatus, String> {
+    let cfg = state.config.clone();
+    let sup_arc = std::sync::Arc::clone(&state.supervisor);
+    run_blocking(move || {
+        let mut sup = sup_arc.lock().unwrap();
+        sup.stop_brain();
+        Ok(sup.poll_status(&cfg))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn toggle_global_stop(state: State<DesktopState>, stop: bool) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.set_global_stop(stop).map_err(|e| e.to_string())?;
-    Ok(stop)
+pub async fn toggle_global_stop(
+    state: State<'_, DesktopState>,
+    stop: bool,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.set_global_stop(stop).map_err(|e| e.to_string())?;
+        Ok(stop)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn run_watchdog_now(state: State<DesktopState>) -> Result<Value, String> {
-    let mut store = open_store(&state.config)?;
-    let stopped = store.is_global_stop_active().unwrap_or(false);
-    let rag_rep = rag::ingest_knowledge_dir(&state.config, &mut store, None).map_err(|e| e.to_string())?;
-    let (snap, diff) = watchdog::run_watchdog_tick_with_notify(&state.config, &store, !stopped)
-        .map_err(|e| e.to_string())?;
-    let sessions_saved = if stopped {
-        0
-    } else {
-        watchdog::record_auto_work_sessions(&state.config, &store).unwrap_or(0)
-    };
-    Ok(json!({
-        "c_free_gb": snap.c_free_gb,
-        "updaters": snap.active_updaters.len(),
-        "has_changes": diff.as_ref().map_or(false, |d| d.has_changes()),
-        "rag_indexed": rag_rep.indexed_files,
-        "rag_removed": rag_rep.removed_missing,
-        "sessions_saved": sessions_saved,
-    }))
+pub async fn run_watchdog_now(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let mut store = open_store(&cfg)?;
+        let stopped = store.is_global_stop_active().unwrap_or(false);
+        let rag_rep = rag::ingest_knowledge_dir(&cfg, &mut store, None).map_err(|e| e.to_string())?;
+        let (snap, diff) = watchdog::run_watchdog_tick_with_notify(&cfg, &store, !stopped)
+            .map_err(|e| e.to_string())?;
+        let sessions_saved = if stopped {
+            0
+        } else {
+            watchdog::record_auto_work_sessions(&cfg, &store).unwrap_or(0)
+        };
+        Ok(json!({
+            "c_free_gb": snap.c_free_gb,
+            "updaters": snap.active_updaters.len(),
+            "has_changes": diff.as_ref().map_or(false, |d| d.has_changes()),
+            "rag_indexed": rag_rep.indexed_files,
+            "rag_removed": rag_rep.removed_missing,
+            "sessions_saved": sessions_saved,
+        }))
+    })
+    .await
 }
 
 // --- Chat & Stateful Approvals ---
 
 #[tauri::command]
-pub fn get_chat_history(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let conv = store.get_or_create_active_conversation().map_err(|e| e.to_string())?;
-    let msgs = store.recent_messages(conv.id, 40).map_err(|e| e.to_string())?;
-    let pending = store.list_pending_actions(Some(conv.id)).unwrap_or_default();
-    let all_convs = store.list_conversations(25).unwrap_or_default();
-    Ok(json!({
-        "conversation_id": conv.id,
-        "title": conv.title,
-        "summary": conv.summary,
-        "messages": msgs,
-        "pending_actions": pending,
-        "conversations": all_convs,
-    }))
+pub async fn get_chat_history(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let conv = store.get_or_create_active_conversation().map_err(|e| e.to_string())?;
+        let msgs = store.recent_messages(conv.id, 40).map_err(|e| e.to_string())?;
+        let pending = store.list_pending_actions(Some(conv.id)).unwrap_or_default();
+        let all_convs = store.list_conversations(25).unwrap_or_default();
+        Ok(json!({
+            "conversation_id": conv.id,
+            "title": conv.title,
+            "summary": conv.summary,
+            "messages": msgs,
+            "pending_actions": pending,
+            "conversations": all_convs,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn new_conversation(state: State<DesktopState>, title: Option<String>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let conv = store.start_new_conversation(title.as_deref()).map_err(|e| e.to_string())?;
-    Ok(json!({"conversation_id": conv.id, "title": conv.title}))
+pub async fn new_conversation(
+    state: State<'_, DesktopState>,
+    title: Option<String>,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let conv = store.start_new_conversation(title.as_deref()).map_err(|e| e.to_string())?;
+        Ok(json!({"conversation_id": conv.id, "title": conv.title}))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn switch_conversation(state: State<DesktopState>, id: i64) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.activate_conversation(id).map_err(|e| e.to_string())
+pub async fn switch_conversation(state: State<'_, DesktopState>, id: i64) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.activate_conversation(id).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn rename_conversation(state: State<DesktopState>, id: i64, title: String) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.rename_conversation(id, &title).map_err(|e| e.to_string())
+pub async fn rename_conversation(
+    state: State<'_, DesktopState>,
+    id: i64,
+    title: String,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.rename_conversation(id, &title).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -222,43 +308,51 @@ pub async fn send_chat_message(
 }
 
 #[tauri::command]
-pub fn resolve_pending_action(
-    state: State<DesktopState>,
+pub async fn resolve_pending_action(
+    state: State<'_, DesktopState>,
     proposal_id: String,
     approve: bool,
 ) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    match agent::resolve_pending_action(&state.config, &store, &proposal_id, approve)
-        .map_err(|e| e.to_string())?
-    {
-        Some((approved, decision, note)) => Ok(json!({
-            "resolved": true,
-            "approved": approved,
-            "decision": decision,
-            "message": note,
-        })),
-        None => Err("Pending action not found or already resolved".into()),
-    }
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        match agent::resolve_pending_action(&cfg, &store, &proposal_id, approve)
+            .map_err(|e| e.to_string())?
+        {
+            Some((approved, decision, note)) => Ok(json!({
+                "resolved": true,
+                "approved": approved,
+                "decision": decision,
+                "message": note,
+            })),
+            None => Err("Pending action not found or already resolved".into()),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn submit_feedback(
-    state: State<DesktopState>,
+pub async fn submit_feedback(
+    state: State<'_, DesktopState>,
     conversation_id: Option<i64>,
     prompt: String,
     rating: String,
     correction: Option<String>,
 ) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let (fb, tr) = learning::record_feedback_and_curate(
-        &store,
-        conversation_id,
-        &prompt,
-        &rating,
-        correction.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(json!({"feedback_id": fb, "training_example_id": tr}))
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let (fb, tr) = learning::record_feedback_and_curate(
+            &store,
+            conversation_id,
+            &prompt,
+            &rating,
+            correction.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({"feedback_id": fb, "training_example_id": tr}))
+    })
+    .await
 }
 
 // --- D:\PersonalAI Vault, Files & Quarantine ---
@@ -278,77 +372,91 @@ fn resolve_under_personal_ai(rel: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn browse_vault(rel_path: String) -> Result<Vec<VaultEntry>, String> {
-    let dir = resolve_under_personal_ai(&rel_path)?;
-    if !dir.is_dir() {
-        return Err(format!("Folder does not exist: {}", dir.display()));
-    }
-    let mut entries = Vec::new();
-    let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        let meta = ent.metadata().ok();
-        let is_dir = p.is_dir();
-        let size_bytes = if is_dir {
-            0
-        } else {
-            meta.map(|m| m.len()).unwrap_or(0)
-        };
-        entries.push(VaultEntry {
-            name: ent.file_name().to_string_lossy().to_string(),
-            path: p.to_string_lossy().to_string(),
-            is_dir,
-            size_bytes,
+pub async fn browse_vault(rel_path: String) -> Result<Vec<VaultEntry>, String> {
+    run_blocking(move || {
+        let dir = resolve_under_personal_ai(&rel_path)?;
+        if !dir.is_dir() {
+            return Err(format!("Folder does not exist: {}", dir.display()));
+        }
+        let mut entries = Vec::new();
+        let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let meta = ent.metadata().ok();
+            let is_dir = p.is_dir();
+            let size_bytes = if is_dir {
+                0
+            } else {
+                meta.map(|m| m.len()).unwrap_or(0)
+            };
+            entries.push(VaultEntry {
+                name: ent.file_name().to_string_lossy().to_string(),
+                path: p.to_string_lossy().to_string(),
+                is_dir,
+                size_bytes,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-    }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Ok(entries)
+        Ok(entries)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_knowledge_note(
-    state: State<DesktopState>,
+pub async fn save_knowledge_note(
+    state: State<'_, DesktopState>,
     filename: String,
     content: String,
 ) -> Result<Value, String> {
-    let clean_name = filename.trim().replace(['\\', '/', ':'], "_");
-    if clean_name.is_empty() {
-        return Err("Filename required".into());
-    }
-    let fname = if clean_name.ends_with(".md") || clean_name.ends_with(".txt") {
-        clean_name
-    } else {
-        format!("{}.md", clean_name)
-    };
-    let dst = state.config.knowledge_dir.join(fname);
-    std::fs::create_dir_all(&state.config.knowledge_dir).map_err(|e| e.to_string())?;
-    std::fs::write(&dst, content).map_err(|e| e.to_string())?;
-    let mut store = open_store(&state.config)?;
-    let rep = rag::ingest_knowledge_dir(&state.config, &mut store, None).map_err(|e| e.to_string())?;
-    Ok(json!({"saved": dst.display().to_string(), "indexed": rep.indexed_files, "chunks": rep.total_chunks_written}))
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let clean_name = filename.trim().replace(['\\', '/', ':'], "_");
+        if clean_name.is_empty() {
+            return Err("Filename required".into());
+        }
+        let fname = if clean_name.ends_with(".md") || clean_name.ends_with(".txt") {
+            clean_name
+        } else {
+            format!("{}.md", clean_name)
+        };
+        let dst = cfg.knowledge_dir.join(fname);
+        std::fs::create_dir_all(&cfg.knowledge_dir).map_err(|e| e.to_string())?;
+        std::fs::write(&dst, content).map_err(|e| e.to_string())?;
+        let mut store = open_store(&cfg)?;
+        let rep = rag::ingest_knowledge_dir(&cfg, &mut store, None).map_err(|e| e.to_string())?;
+        Ok(json!({"saved": dst.display().to_string(), "indexed": rep.indexed_files, "chunks": rep.total_chunks_written}))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clean_personalai_temp() -> Result<Value, String> {
-    let temp_dir = Path::new(r"D:\PersonalAI\Cache\temp");
-    if !temp_dir.is_dir() {
-        return Ok(json!({"removed_entries": 0}));
-    }
-    let mut removed = 0usize;
-    if let Ok(rd) = std::fs::read_dir(temp_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let ok = if p.is_dir() {
-                std::fs::remove_dir_all(&p).is_ok()
-            } else {
-                std::fs::remove_file(&p).is_ok()
-            };
-            if ok {
-                removed += 1;
+pub async fn clean_personalai_temp() -> Result<Value, String> {
+    run_blocking(move || {
+        let temp_dir = Path::new(r"D:\PersonalAI\Cache\temp");
+        if !temp_dir.is_dir() {
+            return Ok(json!({"removed_entries": 0}));
+        }
+        let mut removed = 0usize;
+        if let Ok(rd) = std::fs::read_dir(temp_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let ok = if p.is_dir() {
+                    std::fs::remove_dir_all(&p).is_ok()
+                } else {
+                    std::fs::remove_file(&p).is_ok()
+                };
+                if ok {
+                    removed += 1;
+                }
             }
         }
-    }
-    Ok(json!({"removed_entries": removed}))
+        Ok(json!({"removed_entries": removed}))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -373,233 +481,343 @@ pub async fn scan_duplicates(path: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn quarantine_files_ui(state: State<DesktopState>, paths: Vec<String>, reason: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let allow = |_: &ActionProposal| -> bool { true };
-    let rep = quarantine::quarantine_files(&state.config, &store, &pbufs, &reason, &allow)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn quarantine_files_ui(
+    state: State<'_, DesktopState>,
+    paths: Vec<String>,
+    reason: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let allow = |_: &ActionProposal| -> bool { true };
+        let rep = quarantine::quarantine_files(&cfg, &store, &pbufs, &reason, &allow)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_quarantine_and_moves(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let batches = store.list_quarantine_batches().map_err(|e| e.to_string())?;
-    let moves = store.list_recent_file_moves(25).map_err(|e| e.to_string())?;
-    Ok(json!({"quarantine": batches, "file_moves": moves}))
+pub async fn list_quarantine_and_moves(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let batches = store.list_quarantine_batches().map_err(|e| e.to_string())?;
+        let moves = store.list_recent_file_moves(25).map_err(|e| e.to_string())?;
+        Ok(json!({"quarantine": batches, "file_moves": moves}))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn restore_quarantine_ui(state: State<DesktopState>, batch_id: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let allow = |_: &ActionProposal| -> bool { true };
-    let rep = quarantine::restore_batch(&store, &batch_id, &allow).map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn restore_quarantine_ui(
+    state: State<'_, DesktopState>,
+    batch_id: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let allow = |_: &ActionProposal| -> bool { true };
+        let rep = quarantine::restore_batch(&store, &batch_id, &allow).map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn organize_folder_ui(state: State<DesktopState>, dir: String, reason: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let allow = |_: &ActionProposal| -> bool { true };
-    let rep = organizer::organize_folder(&state.config, &store, Path::new(dir.trim()), &reason, &allow)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn organize_folder_ui(
+    state: State<'_, DesktopState>,
+    dir: String,
+    reason: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let allow = |_: &ActionProposal| -> bool { true };
+        let rep = organizer::organize_folder(&cfg, &store, Path::new(dir.trim()), &reason, &allow)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn undo_organize_ui(state: State<DesktopState>, batch_id: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let allow = |_: &ActionProposal| -> bool { true };
-    let restored = organizer::undo_organize_batch(&store, &batch_id, &allow).map_err(|e| e.to_string())?;
-    Ok(json!({"restored": restored, "batch_id": batch_id}))
+pub async fn undo_organize_ui(
+    state: State<'_, DesktopState>,
+    batch_id: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let allow = |_: &ActionProposal| -> bool { true };
+        let restored = organizer::undo_organize_batch(&store, &batch_id, &allow).map_err(|e| e.to_string())?;
+        Ok(json!({"restored": restored, "batch_id": batch_id}))
+    })
+    .await
 }
 
 // --- Guardian Apps, Processes, Devices & Watchdog ---
 
 #[tauri::command]
-pub fn get_guardian_data(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let events = store.recent_watchdog_events(30).unwrap_or_default();
-    let allowed_apps = store.list_allowed_apps().unwrap_or_default();
-    let protected_apps = store.list_protected_apps().unwrap_or_default();
-    let devices = guardian::list_connected_devices();
-    let open_windows = win32_float::list_desktop_windows(std::process::id());
-    Ok(json!({
-        "watchdog": events,
-        "allowed_apps": allowed_apps,
-        "protected_apps": protected_apps,
-        "devices": devices,
-        "open_windows": open_windows,
-    }))
+pub async fn get_guardian_data(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let events = store.recent_watchdog_events(30).unwrap_or_default();
+        let allowed_apps = store.list_allowed_apps().unwrap_or_default();
+        let protected_apps = store.list_protected_apps().unwrap_or_default();
+        let devices = guardian::list_connected_devices();
+        let open_windows = win32_float::list_desktop_windows(std::process::id());
+        Ok(json!({
+            "watchdog": events,
+            "allowed_apps": allowed_apps,
+            "protected_apps": protected_apps,
+            "devices": devices,
+            "open_windows": open_windows,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn discover_installed_apps() -> Result<Vec<DiscoveredApp>, String> {
-    tauri::async_runtime::spawn_blocking(move || guardian::discover_installed_apps().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    run_blocking(move || guardian::discover_installed_apps().map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
-pub fn allow_app_ui(state: State<DesktopState>, alias: String, executable: String, name: String) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    authority::register_allowed_app(&store, &alias, &executable, &name).map_err(|e| e.to_string())?;
-    Ok(true)
+pub async fn allow_app_ui(
+    state: State<'_, DesktopState>,
+    alias: String,
+    executable: String,
+    name: String,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        authority::register_allowed_app(&store, &alias, &executable, &name).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn protect_app_ui(state: State<DesktopState>, name: String, reason: String) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.add_protected_app(&name, &reason).map_err(|e| e.to_string())?;
-    Ok(true)
+pub async fn protect_app_ui(
+    state: State<'_, DesktopState>,
+    name: String,
+    reason: String,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.add_protected_app(&name, &reason).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn close_process_ui(state: State<DesktopState>, target: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let allow = |_: &ActionProposal| -> bool { true };
-    let out = authority::close_application(&store, &target, &allow).map_err(|e| e.to_string())?;
-    serde_json::to_value(out).map_err(|e| e.to_string())
+pub async fn close_process_ui(state: State<'_, DesktopState>, target: String) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let allow = |_: &ActionProposal| -> bool { true };
+        let out = authority::close_application(&store, &target, &allow).map_err(|e| e.to_string())?;
+        serde_json::to_value(out).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 // --- Brain, World Model, RAG ---
 
 #[tauri::command]
-pub fn get_brain_data(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let facts = store.list_world_facts(false).unwrap_or_default();
-    let memories = store.search_memories("", 30).unwrap_or_default();
-    let doc_paths = store.list_knowledge_doc_paths().unwrap_or_default();
-    Ok(json!({
-        "world_facts": facts,
-        "memories": memories,
-        "knowledge_docs": doc_paths,
-    }))
+pub async fn get_brain_data(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let facts = store.list_world_facts(false).unwrap_or_default();
+        let memories = store.search_memories("", 30).unwrap_or_default();
+        let doc_paths = store.list_knowledge_doc_paths().unwrap_or_default();
+        Ok(json!({
+            "world_facts": facts,
+            "memories": memories,
+            "knowledge_docs": doc_paths,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn approve_world_fact(state: State<DesktopState>, id: i64, status: String) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.set_world_fact_status(id, &status).map_err(|e| e.to_string())
+pub async fn approve_world_fact(
+    state: State<'_, DesktopState>,
+    id: i64,
+    status: String,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.set_world_fact_status(id, &status).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn add_world_fact_ui(
-    state: State<DesktopState>,
+pub async fn add_world_fact_ui(
+    state: State<'_, DesktopState>,
     category: String,
     subject: String,
     predicate: String,
     value: String,
 ) -> Result<i64, String> {
-    let store = open_store(&state.config)?;
-    store
-        .upsert_world_fact(&category, &subject, &predicate, &value, "user", 1.0, "verified_user")
-        .map_err(|e| e.to_string())
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store
+            .upsert_world_fact(&category, &subject, &predicate, &value, "user", 1.0, "verified_user")
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn search_knowledge_ui(state: State<DesktopState>, query: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let hits = rag::search_knowledge(&store, &query, 10).map_err(|e| e.to_string())?;
-    serde_json::to_value(hits).map_err(|e| e.to_string())
+pub async fn search_knowledge_ui(
+    state: State<'_, DesktopState>,
+    query: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let hits = rag::search_knowledge(&store, &query, 10).map_err(|e| e.to_string())?;
+        serde_json::to_value(hits).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn run_brain_gc_ui(state: State<DesktopState>) -> Result<Value, String> {
-    let mut store = open_store(&state.config)?;
-    let policy = eva_core::memory::RetentionPolicy {
-        archive_dir: Some(state.config.backup_dir.join("Archive")),
-        ..Default::default()
-    };
-    let rep = store.run_gc(&policy, false).map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn run_brain_gc_ui(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let mut store = open_store(&cfg)?;
+        let policy = eva_core::memory::RetentionPolicy {
+            archive_dir: Some(cfg.backup_dir.join("Archive")),
+            ..Default::default()
+        };
+        let rep = store.run_gc(&policy, false).map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 // --- Projects, Coding Buddy, Skills ---
 
 #[tauri::command]
-pub fn get_coding_data(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let projects = store.list_projects().unwrap_or_default();
-    let sessions = store.list_work_sessions(20).unwrap_or_default();
-    let skills_list = store.list_skills().unwrap_or_default();
-    Ok(json!({
-        "projects": projects,
-        "sessions": sessions,
-        "skills": skills_list,
-    }))
+pub async fn get_coding_data(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let projects = store.list_projects().unwrap_or_default();
+        let sessions = store.list_work_sessions(20).unwrap_or_default();
+        let skills_list = store.list_skills().unwrap_or_default();
+        Ok(json!({
+            "projects": projects,
+            "sessions": sessions,
+            "skills": skills_list,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn add_project_ui(
-    state: State<DesktopState>,
+pub async fn add_project_ui(
+    state: State<'_, DesktopState>,
     name: String,
     path: String,
     lang: Option<String>,
     ide: Option<String>,
 ) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store
-        .upsert_project(&name, &path, lang.as_deref(), ide.as_deref(), None, None)
-        .map_err(|e| e.to_string())?;
-    Ok(true)
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store
+            .upsert_project(&name, &path, lang.as_deref(), ide.as_deref(), None, None)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn project_git_diff_ui(path: String, staged: bool) -> Result<Value, String> {
-    let rep = coding::git_diff_summary(Path::new(path.trim()), staged).map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn project_git_diff_ui(path: String, staged: bool) -> Result<Value, String> {
+    run_blocking(move || {
+        let rep = coding::git_diff_summary(Path::new(path.trim()), staged).map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn run_project_tests_ui(state: State<DesktopState>, path: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let allow = |_: &ActionProposal| -> bool { true };
-    let res = coding::run_project_tests(&store, Path::new(path.trim()), &allow).map_err(|e| e.to_string())?;
-    serde_json::to_value(res).map_err(|e| e.to_string())
+pub async fn run_project_tests_ui(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let allow = |_: &ActionProposal| -> bool { true };
+        let res = coding::run_project_tests(&store, Path::new(path.trim()), &allow).map_err(|e| e.to_string())?;
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn run_skill_ui(state: State<DesktopState>, id: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let protected = store.list_protected_apps().unwrap_or_default();
-    let allow = |_: &ActionProposal| -> bool { true };
-    let rep = skills::execute_skill(&state.config, &store, &id, false, &protected, &allow)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(rep).map_err(|e| e.to_string())
+pub async fn run_skill_ui(state: State<'_, DesktopState>, id: String) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let protected = store.list_protected_apps().unwrap_or_default();
+        let allow = |_: &ActionProposal| -> bool { true };
+        let rep = skills::execute_skill(&cfg, &store, &id, false, &protected, &allow)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 // --- Web Scrape, Official Research & Cloud Providers ---
 
 #[tauri::command]
-pub fn get_cloud_data(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let profiles: Vec<Value> = store
-        .list_provider_profiles()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| {
-            let src = providers::provider_key_source(&p);
-            json!({
-                "id": p.id,
-                "provider": p.provider,
-                "label": p.label,
-                "base_url": p.base_url,
-                "model": p.model,
-                "api_key_env": p.api_key_env,
-                "status": p.status,
-                "key_source": src,
+pub async fn get_cloud_data(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let profiles: Vec<Value> = store
+            .list_provider_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let src = providers::provider_key_source(&p);
+                json!({
+                    "id": p.id,
+                    "provider": p.provider,
+                    "label": p.label,
+                    "base_url": p.base_url,
+                    "model": p.model,
+                    "api_key_env": p.api_key_env,
+                    "status": p.status,
+                    "key_source": src,
+                })
             })
-        })
-        .collect();
-    let consultations = store.recent_consultations(20).unwrap_or_default();
-    Ok(json!({"providers": profiles, "consultations": consultations}))
+            .collect();
+        let consultations = store.recent_consultations(20).unwrap_or_default();
+        Ok(json!({"providers": profiles, "consultations": consultations}))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn add_provider_ui(
-    state: State<DesktopState>,
+pub async fn add_provider_ui(
+    state: State<'_, DesktopState>,
     id: String,
     provider: String,
     label: String,
@@ -607,17 +825,24 @@ pub fn add_provider_ui(
     model: String,
     api_key_env: String,
 ) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store
-        .upsert_provider_profile(&id, &provider, &label, &base_url, &model, &api_key_env)
-        .map_err(|e| e.to_string())?;
-    Ok(true)
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store
+            .upsert_provider_profile(&id, &provider, &label, &base_url, &model, &api_key_env)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_provider_key_ui(id: String, secret: String) -> Result<String, String> {
-    providers::store_provider_key(&id, &secret).map_err(|e| e.to_string())?;
-    Ok(providers::cred_target_for(&id))
+pub async fn set_provider_key_ui(id: String, secret: String) -> Result<String, String> {
+    run_blocking(move || {
+        providers::store_provider_key(&id, &secret).map_err(|e| e.to_string())?;
+        Ok(providers::cred_target_for(&id))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -666,110 +891,140 @@ pub async fn consult_provider_ui(
 // --- Training, LoRA Models & Voice ---
 
 #[tauri::command]
-pub fn get_training_and_models(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let examples = store.list_all_training_examples(40).unwrap_or_default();
-    let models = store.list_model_versions().unwrap_or_default();
-    let voice_st = voice::check_voice_status();
-    let ptr = std::fs::read_to_string(state.config.adapters_dir.join("active-adapter.txt"))
-        .ok()
-        .map(|s| s.trim().to_string());
-    Ok(json!({
-        "training_examples": examples,
-        "models": models,
-        "active_adapter_ptr": ptr,
-        "voice": voice_st,
-    }))
+pub async fn get_training_and_models(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let examples = store.list_all_training_examples(40).unwrap_or_default();
+        let models = store.list_model_versions().unwrap_or_default();
+        let voice_st = voice::check_voice_status();
+        let ptr = std::fs::read_to_string(cfg.adapters_dir.join("active-adapter.txt"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        Ok(json!({
+            "training_examples": examples,
+            "models": models,
+            "active_adapter_ptr": ptr,
+            "voice": voice_st,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn approve_training_example_ui(state: State<DesktopState>, id: i64, approved: bool) -> Result<bool, String> {
-    let store = open_store(&state.config)?;
-    store.set_training_example_approved(id, approved).map_err(|e| e.to_string())
+pub async fn approve_training_example_ui(
+    state: State<'_, DesktopState>,
+    id: i64,
+    approved: bool,
+) -> Result<bool, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store.set_training_example_approved(id, approved).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn export_training_ui(state: State<DesktopState>) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    let examples = store.list_approved_training_examples().map_err(|e| e.to_string())?;
-    let out_path = state.config.memory_dir.join("training_dataset.jsonl");
-    std::fs::create_dir_all(&state.config.memory_dir).map_err(|e| e.to_string())?;
-    let mut file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-    let mut ids = Vec::with_capacity(examples.len());
-    for ex in &examples {
-        let expected: Value = serde_json::from_str(&ex.expected_json)
-            .unwrap_or_else(|_| Value::String(ex.expected_json.clone()));
-        let context: Value = serde_json::from_str(&ex.context_json)
-            .unwrap_or_else(|_| Value::String(ex.context_json.clone()));
-        let line = json!({
-            "id": ex.id,
-            "instruction": ex.instruction,
-            "context": context,
-            "expected": expected,
-            "source": ex.source,
-        });
-        serde_json::to_writer(&mut file, &line).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        file.write_all(b"\n").map_err(|e| e.to_string())?;
-        ids.push(ex.id);
-    }
-    store.mark_training_examples_exported(&ids).map_err(|e| e.to_string())?;
-    Ok(json!({"exported": ids.len(), "path": out_path.display().to_string()}))
+pub async fn export_training_ui(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        let examples = store.list_approved_training_examples().map_err(|e| e.to_string())?;
+        let out_path = cfg.memory_dir.join("training_dataset.jsonl");
+        std::fs::create_dir_all(&cfg.memory_dir).map_err(|e| e.to_string())?;
+        let mut file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        let mut ids = Vec::with_capacity(examples.len());
+        for ex in &examples {
+            let expected: Value = serde_json::from_str(&ex.expected_json)
+                .unwrap_or_else(|_| Value::String(ex.expected_json.clone()));
+            let context: Value = serde_json::from_str(&ex.context_json)
+                .unwrap_or_else(|_| Value::String(ex.context_json.clone()));
+            let line = json!({
+                "id": ex.id,
+                "instruction": ex.instruction,
+                "context": context,
+                "expected": expected,
+                "source": ex.source,
+            });
+            serde_json::to_writer(&mut file, &line).map_err(|e| e.to_string())?;
+            use std::io::Write;
+            file.write_all(b"\n").map_err(|e| e.to_string())?;
+            ids.push(ex.id);
+        }
+        store.mark_training_examples_exported(&ids).map_err(|e| e.to_string())?;
+        Ok(json!({"exported": ids.len(), "path": out_path.display().to_string()}))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn register_and_activate_model(
-    state: State<DesktopState>,
+pub async fn register_and_activate_model(
+    state: State<'_, DesktopState>,
     version: String,
     adapter_path: String,
     score: f64,
     notes: String,
 ) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    store
-        .register_model_version(&version, "Qwen/Qwen3-1.7B", &adapter_path, score, &notes)
-        .map_err(|e| e.to_string())?;
-    if let Some(mv) = store.activate_model_version(&version).map_err(|e| e.to_string())? {
-        std::fs::create_dir_all(&state.config.adapters_dir).map_err(|e| e.to_string())?;
-        std::fs::write(state.config.adapters_dir.join("active-adapter.txt"), mv.adapter_path.trim())
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        store
+            .register_model_version(&version, "Qwen/Qwen3-1.7B", &adapter_path, score, &notes)
             .map_err(|e| e.to_string())?;
-        Ok(json!({"activated": mv.version, "adapter_path": mv.adapter_path}))
-    } else {
-        Err("Model registration failed".into())
-    }
+        if let Some(mv) = store.activate_model_version(&version).map_err(|e| e.to_string())? {
+            std::fs::create_dir_all(&cfg.adapters_dir).map_err(|e| e.to_string())?;
+            std::fs::write(cfg.adapters_dir.join("active-adapter.txt"), mv.adapter_path.trim())
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"activated": mv.version, "adapter_path": mv.adapter_path}))
+        } else {
+            Err("Model registration failed".into())
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn activate_model_ui(state: State<DesktopState>, version: String) -> Result<Value, String> {
-    let store = open_store(&state.config)?;
-    if let Some(mv) = store.activate_model_version(&version).map_err(|e| e.to_string())? {
-        std::fs::create_dir_all(&state.config.adapters_dir).map_err(|e| e.to_string())?;
-        std::fs::write(state.config.adapters_dir.join("active-adapter.txt"), mv.adapter_path.trim())
-            .map_err(|e| e.to_string())?;
-        Ok(json!({"activated": mv.version, "adapter_path": mv.adapter_path}))
-    } else {
-        Err(format!("Model '{}' not found", version))
-    }
+pub async fn activate_model_ui(
+    state: State<'_, DesktopState>,
+    version: String,
+) -> Result<Value, String> {
+    let cfg = state.config.clone();
+    run_blocking(move || {
+        let store = open_store(&cfg)?;
+        if let Some(mv) = store.activate_model_version(&version).map_err(|e| e.to_string())? {
+            std::fs::create_dir_all(&cfg.adapters_dir).map_err(|e| e.to_string())?;
+            std::fs::write(cfg.adapters_dir.join("active-adapter.txt"), mv.adapter_path.trim())
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"activated": mv.version, "adapter_path": mv.adapter_path}))
+        } else {
+            Err(format!("Model '{}' not found", version))
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn voice_speak_ui(state: State<DesktopState>, text: String, play: bool) -> Result<String, String> {
-    let out_wav = PathBuf::from(r"D:\PersonalAI\Cache\temp\eva_tts.wav");
+pub async fn voice_speak_ui(
+    state: State<'_, DesktopState>,
+    text: String,
+    play: bool,
+) -> Result<String, String> {
     let _ = &state.config;
-    let saved = voice::synthesize_speech(&text, &out_wav, None).map_err(|e| e.to_string())?;
-    if play {
-        voice::play_wav(&saved).map_err(|e| e.to_string())?;
-    }
-    Ok(saved.display().to_string())
+    run_blocking(move || {
+        let out_wav = PathBuf::from(r"D:\PersonalAI\Cache\temp\eva_tts.wav");
+        let saved = voice::synthesize_speech(&text, &out_wav, None).map_err(|e| e.to_string())?;
+        if play {
+            voice::play_wav(&saved).map_err(|e| e.to_string())?;
+        }
+        Ok(saved.display().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn voice_listen_ui(seconds: u64) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        voice::push_to_talk_transcribe(seconds, None).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    run_blocking(move || voice::push_to_talk_transcribe(seconds, None).map_err(|e| e.to_string())).await
 }
 
 // --- FloatDeck Orb, HUD, Window Management & Captures ---
@@ -816,39 +1071,54 @@ pub fn toggle_hud_from_orb(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn list_open_windows_ui() -> Vec<OpenDesktopWindow> {
-    win32_float::list_desktop_windows(std::process::id())
+pub async fn list_open_windows_ui() -> Result<Vec<OpenDesktopWindow>, String> {
+    run_blocking(move || Ok(win32_float::list_desktop_windows(std::process::id()))).await
 }
 
 #[tauri::command]
-pub fn pin_window_ui(state: State<DesktopState>, hwnd: isize, topmost: bool) -> Result<(), String> {
-    win32_float::pin_window(hwnd, topmost)?;
-    let (pid, _) = win32_float::get_process_info(hwnd);
-    let mut overrides = win32_float::load_overrides(&state.overrides_path);
-    overrides.retain(|o| o.hwnd != hwnd);
-    if topmost {
-        overrides.push(ActiveOverride { hwnd, pid, topmost: true });
-    }
-    win32_float::save_overrides(&state.overrides_path, &overrides);
-    Ok(())
+pub async fn pin_window_ui(
+    state: State<'_, DesktopState>,
+    hwnd: isize,
+    topmost: bool,
+) -> Result<(), String> {
+    let overrides_path = state.overrides_path.clone();
+    run_blocking(move || {
+        win32_float::pin_window(hwnd, topmost)?;
+        let (pid, _) = win32_float::get_process_info(hwnd);
+        let mut overrides = win32_float::load_overrides(&overrides_path);
+        overrides.retain(|o| o.hwnd != hwnd);
+        if topmost {
+            overrides.push(ActiveOverride { hwnd, pid, topmost: true });
+        }
+        win32_float::save_overrides(&overrides_path, &overrides);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn snap_window_ui(hwnd: isize, preset: String) -> Result<(), String> {
-    win32_float::snap_window(hwnd, &preset)
+pub async fn snap_window_ui(hwnd: isize, preset: String) -> Result<(), String> {
+    run_blocking(move || win32_float::snap_window(hwnd, &preset)).await
 }
 
 #[tauri::command]
-pub fn restore_all_windows_ui(state: State<DesktopState>) -> usize {
-    win32_float::restore_all_overrides(&state.overrides_path)
+pub async fn restore_all_windows_ui(state: State<'_, DesktopState>) -> Result<usize, String> {
+    let overrides_path = state.overrides_path.clone();
+    run_blocking(move || Ok(win32_float::restore_all_overrides(&overrides_path))).await
 }
 
 #[tauri::command]
-pub fn capture_foreground_window_ui(state: State<DesktopState>) -> Result<WindowCapture, String> {
-    let target = win32_float::get_foreground_window(std::process::id())
-        .or_else(|| win32_float::list_desktop_windows(std::process::id()).into_iter().next())
-        .ok_or_else(|| "No visible desktop window found to capture".to_string())?;
-    let cap = win32_float::capture_window_png(target.hwnd, &target.title, &state.config.captures_dir)?;
+pub async fn capture_foreground_window_ui(
+    state: State<'_, DesktopState>,
+) -> Result<WindowCapture, String> {
+    let cfg = state.config.clone();
+    let cap = run_blocking(move || {
+        let target = win32_float::get_foreground_window(std::process::id())
+            .or_else(|| win32_float::list_desktop_windows(std::process::id()).into_iter().next())
+            .ok_or_else(|| "No visible desktop window found to capture".to_string())?;
+        win32_float::capture_window_png(target.hwnd, &target.title, &cfg.captures_dir)
+    })
+    .await?;
     *state.last_capture.lock().unwrap() = Some(cap.clone());
     Ok(cap)
 }

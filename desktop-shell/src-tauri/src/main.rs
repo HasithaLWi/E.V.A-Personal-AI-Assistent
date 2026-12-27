@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod brain_supervisor;
 mod commands;
@@ -22,6 +22,11 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 fn main() {
     let cfg = EvaConfig::default();
     let _ = cfg.ensure_dirs();
+    let panic_log_dir = cfg.log_dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        commands::append_studio_log(&panic_log_dir, &format!("PANIC: {}", info));
+    }));
+
     let overrides_path = cfg.memory_dir.join("active_overrides.json");
     let _ = win32_float::recover_crashed_overrides(&overrides_path);
 
@@ -29,20 +34,30 @@ fn main() {
     let bg_cfg = cfg.clone();
     let bg_sup = Arc::clone(&supervisor);
 
-    // Non-blocking startup: start managed local Vulkan llama-server + initial Watchdog/RAG pass
+    // Non-blocking startup: attach/start local Vulkan llama-server quickly, then defer heavy Watchdog/RAG
     thread::spawn(move || {
         {
             let mut sup = bg_sup.lock().unwrap();
-            sup.start_brain(&bg_cfg, "vulkan");
+            let _ = sup.start_brain(&bg_cfg, "vulkan");
         }
+        thread::sleep(Duration::from_secs(6));
         loop {
-            if let Ok(mut store) = BrainStore::open(&bg_cfg.db_path) {
-                let _ = skills::ensure_default_skills(&bg_cfg, &store);
-                let stopped = store.is_global_stop_active().unwrap_or(false);
-                let _ = rag::ingest_knowledge_dir(&bg_cfg, &mut store, None);
-                let _ = watchdog::run_watchdog_tick_with_notify(&bg_cfg, &store, !stopped);
-                if !stopped {
-                    let _ = watchdog::record_auto_work_sessions(&bg_cfg, &store);
+            match BrainStore::open(&bg_cfg.db_path) {
+                Ok(mut store) => {
+                    let _ = skills::ensure_default_skills(&bg_cfg, &store);
+                    let stopped = store.is_global_stop_active().unwrap_or(false);
+                    if let Err(e) = rag::ingest_knowledge_dir(&bg_cfg, &mut store, None) {
+                        commands::append_studio_log(&bg_cfg.log_dir, &format!("RAG tick error: {}", e));
+                    }
+                    if let Err(e) = watchdog::run_watchdog_tick_with_notify(&bg_cfg, &store, !stopped) {
+                        commands::append_studio_log(&bg_cfg.log_dir, &format!("Watchdog tick error: {}", e));
+                    }
+                    if !stopped {
+                        let _ = watchdog::record_auto_work_sessions(&bg_cfg, &store);
+                    }
+                }
+                Err(e) => {
+                    commands::append_studio_log(&bg_cfg.log_dir, &format!("Background DB open error: {}", e));
                 }
             }
             thread::sleep(Duration::from_secs(300));
@@ -124,7 +139,22 @@ fn main() {
             commands::get_last_capture,
             commands::open_sticky_note,
             commands::open_companion_tool,
+            commands::log_ui_error,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    "main" => {
+                        window.app_handle().exit(0);
+                    }
+                    "orb" | "hud" => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+            }
+        })
         .setup(|app| {
             // Tray Menu
             let open_studio = MenuItem::with_id(app, "open_studio", "Open E.V.A. Studio", true, None::<&str>)?;

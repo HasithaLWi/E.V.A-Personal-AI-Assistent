@@ -77,9 +77,11 @@
           <div class="toolbar">
             <span class="mono" id="vaultBreadcrumb">D:\PersonalAI</span>
             <button class="sm" onclick="browseVault('Models')">Models</button>
-            <button class="sm" onclick="browseVault('Knowledge')">Knowledge</button>
-            <button class="sm" onclick="browseVault('Skills')">Skills</button>
+            <button class="sm" onclick="browseVault('Brain\\Knowledge')">Knowledge</button>
+            <button class="sm" onclick="browseVault('Brain\\Skills')">Skills</button>
+            <button class="sm" onclick="browseVault('Brain\\Captures')">Captures</button>
             <button class="sm" onclick="browseVault('Backups\\Quarantine')">Quarantine</button>
+            <button class="sm" onclick="browseVault('Cache')">Cache</button>
             <button class="sm" onclick="browseVault('Logs')">Logs</button>
           </div>
           <div class="list" id="vaultList"></div>
@@ -293,6 +295,16 @@
     </main>
   </div>
 </div>
-<script src="app.js"></script>
+<script>
+window.addEventListener("error", function(ev) {
+  var msg = "Uncaught JS Error: " + (ev.message || "") + " (" + (ev.filename || "") + ":" + (ev.lineno || 0) + ":" + (ev.colno || 0) + ")";
+  var tm = document.getElementById("topMeta");
+  if (tm && tm.textContent === "Initializing...") tm.textContent = msg;
+  if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+    window.__TAURI__.core.invoke("log_ui_error", { msg: msg }).catch(function() {});
+  }
+}, true);
+</script>
+<script src="app.js" charset="utf-8"></script>
 </body>
 </html>

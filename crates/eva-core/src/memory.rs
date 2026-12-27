@@ -384,10 +384,18 @@ impl BrainStore {
 
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )?;
+        let ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver >= 9 {
+            return Ok(());
+        }
 
+        self.conn.execute_batch(
+            r#"
             CREATE TABLE IF NOT EXISTS memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,
@@ -709,6 +717,7 @@ impl BrainStore {
 
         self.seed_default_protections()?;
         self.seed_default_allowlists()?;
+        self.conn.execute_batch("PRAGMA user_version = 9;")?;
         Ok(())
     }
 

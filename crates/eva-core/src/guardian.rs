@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::{Disks, ProcessesToUpdate, System};
 use walkdir::WalkDir;
 
@@ -151,15 +152,26 @@ pub fn get_disk_usage(drive_filter: Option<&str>) -> Vec<DriveInfo> {
     out
 }
 
+static PROC_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+
 pub fn get_running_processes(
     sort_by: &str,
     limit: usize,
     protected: &[ProtectedApp],
 ) -> (f64, f64, f64, Vec<ProcessSummary>) {
-    let mut sys = System::new();
+    let mut already_warm = true;
+    let lock = PROC_SYS.get_or_init(|| {
+        already_warm = false;
+        let mut sys = System::new();
+        sys.refresh_memory();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        Mutex::new(sys)
+    });
+    let mut sys = lock.lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_memory();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    std::thread::sleep(std::time::Duration::from_millis(180));
+    if !already_warm && sort_by.eq_ignore_ascii_case("cpu") {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
     sys.refresh_processes(ProcessesToUpdate::All, true);
 
     let total_gb = round2(bytes_to_gb(sys.total_memory()));
