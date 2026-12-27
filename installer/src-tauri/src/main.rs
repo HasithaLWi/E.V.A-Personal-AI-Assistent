@@ -172,7 +172,7 @@ fn register_per_user_uninstall(install_dir: &Path, uninstaller_exe: &Path) -> bo
     ok
 }
 
-pub fn uninstall_app_dir(install_dir: &Path) -> Result<(), String> {
+pub fn uninstall_app_dir(install_dir: &Path, remove_registry: bool) -> Result<(), String> {
     validate_install_dir(install_dir)?;
     for rel in ["E.V.A.exe", "eva.exe", "eva-daemon.exe", "Uninstall-EVA.cmd"] {
         let p = install_dir.join(rel);
@@ -180,17 +180,19 @@ pub fn uninstall_app_dir(install_dir: &Path) -> Result<(), String> {
             let _ = std::fs::remove_file(p);
         }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let desktop_lnk = PathBuf::from(&profile).join("Desktop").join("E.V.A. Studio.lnk");
-        let _ = std::fs::remove_file(desktop_lnk);
+    if remove_registry {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let desktop_lnk = PathBuf::from(&profile).join("Desktop").join("E.V.A. Studio.lnk");
+            let _ = std::fs::remove_file(desktop_lnk);
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let start_dir = PathBuf::from(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\E.V.A.");
+            let _ = std::fs::remove_dir_all(start_dir);
+        }
+        let _ = Command::new("reg.exe")
+            .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EVAStudio", "/f"])
+            .status();
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let start_dir = PathBuf::from(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\E.V.A.");
-        let _ = std::fs::remove_dir_all(start_dir);
-    }
-    let _ = Command::new("reg.exe")
-        .args(["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\EVAStudio", "/f"])
-        .status();
     Ok(())
 }
 
@@ -312,7 +314,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--uninstall") {
         if let Some(dir) = args.get(pos + 1) {
-            let _ = uninstall_app_dir(Path::new(dir));
+            let _ = uninstall_app_dir(Path::new(dir), true);
         }
         return;
     }
@@ -351,7 +353,7 @@ mod tests {
         std::fs::write(app_dir.join("E.V.A.exe"), b"bin").unwrap();
         std::fs::write(brain_dir.join("eva.db"), b"keepme").unwrap();
 
-        uninstall_app_dir(&app_dir).unwrap();
+        uninstall_app_dir(&app_dir, false).unwrap();
         assert!(!app_dir.join("E.V.A.exe").exists());
         assert!(brain_dir.join("eva.db").exists());
 
