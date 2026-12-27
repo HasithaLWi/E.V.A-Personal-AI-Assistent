@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use eva_core::agent::{self, EvaAgent};
 use eva_core::authority;
-use eva_core::config::EvaConfig;
+use eva_core::config::{EvaConfig, ThinkLevel};
 use eva_core::guardian;
 use eva_core::learning;
 use eva_core::llm::LlmClient;
@@ -20,7 +20,9 @@ use std::thread;
 use std::time::Duration;
 
 const DASHBOARD_HTML: &str = include_str!("../../../desktop-shell/ui/index.html");
+const DASHBOARD_TOKENS_CSS: &str = include_str!("../../../desktop-shell/ui/tokens.css");
 const DASHBOARD_CSS: &str = include_str!("../../../desktop-shell/ui/app.css");
+const DASHBOARD_ICONS_JS: &str = include_str!("../../../desktop-shell/ui/icons.js");
 const DASHBOARD_JS: &str = include_str!("../../../desktop-shell/ui/app.js");
 const MAX_HTTP_BYTES: usize = 128 * 1024;
 
@@ -194,10 +196,20 @@ fn handle_client(mut stream: TcpStream, cfg: &EvaConfig, notify_enabled: bool) -
             "text/html; charset=utf-8",
             DASHBOARD_HTML.to_string(),
         ),
+        ("GET", "/tokens.css") => (
+            "200 OK",
+            "text/css; charset=utf-8",
+            DASHBOARD_TOKENS_CSS.to_string(),
+        ),
         ("GET", "/app.css") => (
             "200 OK",
             "text/css; charset=utf-8",
             DASHBOARD_CSS.to_string(),
+        ),
+        ("GET", "/icons.js") => (
+            "200 OK",
+            "application/javascript; charset=utf-8",
+            DASHBOARD_ICONS_JS.to_string(),
         ),
         ("GET", "/app.js") => (
             "200 OK",
@@ -227,11 +239,27 @@ fn handle_client(mut stream: TcpStream, cfg: &EvaConfig, notify_enabled: bool) -
         }
         ("GET", "/api/chat/history") => {
             let conv = store.get_or_create_active_conversation()?;
-            let msgs = store.recent_messages(conv.id, 24)?;
+            let msgs = store.recent_messages(conv.id, 40)?;
+            let active_move_batches: Vec<Value> = store
+                .list_active_move_batches()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(batch_id, count)| json!({"batch_id": batch_id, "count": count}))
+                .collect();
+            let active_quarantine_batches: Vec<String> = store
+                .list_quarantine_batches()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| b.status == "active")
+                .map(|b| b.batch_id)
+                .collect();
             let payload = json!({
                 "conversation_id": conv.id,
+                "title": conv.title,
                 "summary": conv.summary,
                 "messages": msgs,
+                "active_move_batches": active_move_batches,
+                "active_quarantine_batches": active_quarantine_batches,
             });
             ("200 OK", "application/json; charset=utf-8", payload.to_string())
         }
@@ -246,7 +274,16 @@ fn handle_client(mut stream: TcpStream, cfg: &EvaConfig, notify_enabled: bool) -
         ("POST", "/api/chat") => {
             let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
             let msg = parsed["message"].as_str().unwrap_or("").trim();
-            let think = parsed["think"].as_bool().unwrap_or(false);
+            let level = parsed["think_level"]
+                .as_str()
+                .map(ThinkLevel::from_str_lossy)
+                .unwrap_or_else(|| {
+                    if parsed["think"].as_bool().unwrap_or(false) {
+                        ThinkLevel::Medium
+                    } else {
+                        ThinkLevel::Off
+                    }
+                });
             if msg.is_empty() {
                 (
                     "400 Bad Request",
@@ -256,7 +293,8 @@ fn handle_client(mut stream: TcpStream, cfg: &EvaConfig, notify_enabled: bool) -
             } else {
                 let agent = EvaAgent::new(cfg, &store);
                 let mut session = agent.start_session(true)?;
-                match agent.run_session_turn_deferred(&mut session, msg, think) {
+                let mut noop = |_stage: &str, _detail: &str, _step: usize| {};
+                match agent.run_session_turn_with_progress(&mut session, msg, level, &mut noop) {
                     Ok(out) => {
                         let pending_ui: Vec<Value> = out
                             .pending_actions

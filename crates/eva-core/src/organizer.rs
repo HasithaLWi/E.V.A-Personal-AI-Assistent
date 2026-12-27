@@ -80,6 +80,194 @@ pub fn is_protected_organize_dir(cfg: &EvaConfig, store: &BrainStore, dir: &Path
     false
 }
 
+pub fn resolve_user_path(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        bail!("Folder path cannot be empty");
+    }
+    if trimmed.contains("..") {
+        bail!("Relative '..' path traversal is not allowed");
+    }
+    let user_home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".to_string());
+    let norm = trimmed.replace('/', "\\");
+    let resolve_alias = |prefix: &str, folder: &str| -> Option<PathBuf> {
+        if norm.eq_ignore_ascii_case(prefix) {
+            Some(PathBuf::from(&user_home).join(folder))
+        } else if norm
+            .get(..prefix.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+            && norm.as_bytes().get(prefix.len()) == Some(&b'\\')
+        {
+            Some(PathBuf::from(&user_home).join(folder).join(&norm[prefix.len() + 1..]))
+        } else {
+            None
+        }
+    };
+    if let Some(p) = resolve_alias("desktop", "Desktop")
+        .or_else(|| resolve_alias("downloads", "Downloads"))
+        .or_else(|| resolve_alias("documents", "Documents"))
+        .or_else(|| resolve_alias("pictures", "Pictures"))
+    {
+        return Ok(p);
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn is_system_blocked_dir(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .to_lowercase()
+        .replace('/', "\\");
+    let norm = norm.trim_end_matches('\\');
+    [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+        "c:\\system volume information",
+    ]
+    .iter()
+    .any(|p| norm == *p || norm.starts_with(&format!("{}\\", p)))
+}
+
+pub fn list_folder_entries(raw_path: &str) -> Result<serde_json::Value> {
+    let dir = resolve_user_path(raw_path)?;
+    if is_system_blocked_dir(&dir) {
+        bail!("Access to OS system directory '{}' is blocked.", dir.display());
+    }
+    if !dir.is_dir() {
+        bail!("Folder does not exist: {}", dir.display());
+    }
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            folders.push(name);
+        } else {
+            files.push(name);
+        }
+    }
+    folders.sort_by_key(|a| a.to_lowercase());
+    files.sort_by_key(|a| a.to_lowercase());
+    let total_folders = folders.len();
+    let total_files = files.len();
+    folders.truncate(50);
+    files.truncate(50);
+    Ok(serde_json::json!({
+        "path": dir.display().to_string(),
+        "total_folders": total_folders,
+        "total_files": total_files,
+        "folders": folders,
+        "files": files,
+    }))
+}
+
+pub fn create_or_rename_folder(
+    cfg: &EvaConfig,
+    store: &BrainStore,
+    parent_or_path: &str,
+    folder_name: Option<&str>,
+    rename_from: Option<&str>,
+    confirm: ConfirmFn<'_>,
+) -> Result<serde_json::Value> {
+    if store.is_global_stop_active()? {
+        bail!("Global Stop is active. Resume first.");
+    }
+    let base = resolve_user_path(parent_or_path)?;
+    if is_protected_organize_dir(cfg, store, &base) || is_system_blocked_dir(&base) {
+        bail!("Refused folder mutation inside protected directory: {}", base.display());
+    }
+    let target = match folder_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            if name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']) {
+                bail!("Invalid Windows folder name '{}'", name);
+            }
+            base.join(name)
+        }
+        None => base.clone(),
+    };
+    if is_protected_organize_dir(cfg, store, &target) || is_system_blocked_dir(&target) {
+        bail!("Refused protected target folder: {}", target.display());
+    }
+
+    if let Some(old_name) = rename_from.map(str::trim).filter(|s| !s.is_empty()) {
+        let src = if Path::new(old_name).is_absolute() {
+            PathBuf::from(old_name)
+        } else {
+            base.join(old_name)
+        };
+        if !src.is_dir() {
+            bail!("Source folder to rename does not exist: {}", src.display());
+        }
+        let prop = ActionProposal {
+            level: PermissionLevel::L2AppAndFileOrganize,
+            action: "rename_folder".into(),
+            target: target.display().to_string(),
+            details: format!("Rename '{}' -> '{}'", src.display(), target.display()),
+        };
+        if !confirm(&prop) {
+            bail!("Action denied by user confirmation gate");
+        }
+        std::fs::rename(&src, &target)?;
+        return Ok(serde_json::json!({
+            "renamed": true,
+            "from": src.display().to_string(),
+            "path": target.display().to_string(),
+            "message": format!("Renamed folder to {}", target.display()),
+        }));
+    }
+
+    let prop = ActionProposal {
+        level: PermissionLevel::L2AppAndFileOrganize,
+        action: "create_folder".into(),
+        target: target.display().to_string(),
+        details: format!("Create folder '{}'", target.display()),
+    };
+    if !confirm(&prop) {
+        bail!("Action denied by user confirmation gate");
+    }
+    std::fs::create_dir_all(&target)?;
+    Ok(serde_json::json!({
+        "created": true,
+        "path": target.display().to_string(),
+        "message": format!("Created folder {}", target.display()),
+    }))
+}
+
+pub fn open_folder_in_explorer(
+    store: &BrainStore,
+    raw_path: &str,
+    confirm: ConfirmFn<'_>,
+) -> Result<serde_json::Value> {
+    if store.is_global_stop_active()? {
+        bail!("Global Stop is active. Resume first.");
+    }
+    let dir = resolve_user_path(raw_path)?;
+    if is_system_blocked_dir(&dir) {
+        bail!("Opening system directory '{}' is blocked.", dir.display());
+    }
+    if !dir.is_dir() {
+        bail!("Folder does not exist: {}", dir.display());
+    }
+    let prop = ActionProposal {
+        level: PermissionLevel::L2AppAndFileOrganize,
+        action: "open_folder".into(),
+        target: dir.display().to_string(),
+        details: format!("Open folder '{}' in Windows File Explorer", dir.display()),
+    };
+    if !confirm(&prop) {
+        bail!("Action denied by user confirmation gate");
+    }
+    Command::new("explorer.exe").arg(&dir).spawn()?;
+    Ok(serde_json::json!({
+        "opened": true,
+        "path": dir.display().to_string(),
+        "message": format!("Opened folder {}", dir.display()),
+    }))
+}
+
 /// Scans top-level files inside a user folder (`Downloads`, `Screenshots`, etc.) and plans
 /// category-based organization without touching protected OS or registered project folders.
 pub fn plan_organize_folder(
@@ -118,10 +306,16 @@ pub fn plan_organize_folder(
         let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if fname.starts_with('.') || fname.eq_ignore_ascii_case("desktop.ini") {
+        if fname.starts_with('.')
+            || fname.eq_ignore_ascii_case("desktop.ini")
+            || fname.eq_ignore_ascii_case("thumbs.db")
+        {
             continue;
         }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url") {
+            continue;
+        }
         let cat = classify_extension(ext);
         if p.parent()
             .and_then(|par| par.file_name())

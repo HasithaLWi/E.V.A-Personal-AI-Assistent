@@ -1,6 +1,16 @@
 const EVA_IN_TAURI = Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
 const tInvoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
 
+hydrateEvaIcons();
+
+let activeConvId = null;
+let globalStop = false;
+let lastPrompt = "";
+let activeMoveBatchIds = new Set();
+let activeQuarantineBatchIds = new Set();
+let liveProgressEl = null;
+let liveProgressSteps = [];
+
 function reportStudioError(msg) {
   if (!EVA_IN_TAURI) return;
   tInvoke("log_ui_error", { msg: String(msg) }).catch(() => {});
@@ -18,10 +28,6 @@ window.addEventListener("unhandledrejection", ev => {
   if (cs) cs.textContent = msg;
   reportStudioError(msg);
 });
-
-let activeConvId = null;
-let globalStop = false;
-let lastPrompt = "";
 
 if (!EVA_IN_TAURI) {
   document.querySelectorAll(".tauri-only").forEach(el => { el.style.display = "none"; });
@@ -65,6 +71,48 @@ function switchTab(name, btn) {
   if (name === "train") loadTrainingModels();
 }
 
+function syncModelSelect(st) {
+  const sel = document.getElementById("modelSelect");
+  if (!sel || !EVA_IN_TAURI) return;
+  const localModels = st.brain_process?.available_models || [];
+  const cloudModels = st.cloud_models || [];
+  const curActive = st.brain_process?.active_model || "";
+
+  const opts = [];
+  for (const m of localModels) {
+    opts.push(`<option value="${esc(m.path)}">${esc(m.name)} (${m.size_gb} GB)</option>`);
+  }
+  for (const c of cloudModels) {
+    opts.push(`<option value="${esc(c.id)}">Cloud: ${esc(c.name)}</option>`);
+  }
+  if (!opts.length) {
+    opts.push(`<option value="">No models found under D:\\PersonalAI\\Models</option>`);
+  }
+  const nextHtml = opts.join("");
+  if (sel.innerHTML !== nextHtml) sel.innerHTML = nextHtml;
+  if (curActive && Array.from(sel.options).some(o => o.value === curActive)) {
+    sel.value = curActive;
+  }
+}
+
+async function onModelChange() {
+  if (!EVA_IN_TAURI) return;
+  const sel = document.getElementById("modelSelect");
+  const target = sel.value;
+  if (!target) return;
+  sel.disabled = true;
+  document.getElementById("chatStatus").textContent = "Switching model...";
+  try {
+    const st = await tInvoke("select_model_ui", { target, mode: "vulkan" });
+    document.getElementById("chatStatus").textContent = st.note || "Model switched.";
+    await refreshStatus();
+  } catch (e) {
+    document.getElementById("chatStatus").textContent = `Model switch error: ${String(e)}`;
+  } finally {
+    sel.disabled = false;
+  }
+}
+
 async function refreshStatus() {
   try {
     const st = EVA_IN_TAURI ? await tInvoke("get_studio_status") : await httpJson("/api/status");
@@ -84,6 +132,8 @@ async function refreshStatus() {
 
     document.getElementById("topMeta").textContent =
       `RAM ${st.ram_used_gb}/${st.ram_total_gb} GB • C: ${(st.drives?.[0]?.free_gb ?? "-")} GB free`;
+
+    syncModelSelect(st);
 
     if (st.drives && document.getElementById("driveList")) {
       document.getElementById("driveList").innerHTML = st.drives.map(d =>
@@ -128,7 +178,7 @@ async function toggleStop() {
   await refreshStatus();
 }
 
-// --- TAB 1: CHAT & APPROVALS ---
+// --- TAB 1: CHAT, IN-CHAT PROGRESS & RESTORE ---
 function appendBubble(role, text, extraHtml = "") {
   const box = document.getElementById("chatMessages");
   const div = document.createElement("div");
@@ -136,18 +186,76 @@ function appendBubble(role, text, extraHtml = "") {
   div.innerHTML = `<div>${renderMarkdown(text)}</div>${extraHtml}`;
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function buildRestoreHtmlForText(text) {
+  const hits = new Set();
+  const orgRe = /\borg-\d{8}-\d{6}-\d+\b/g;
+  const qRe = /\bq-\d{8}-\d{6}-\d+\b/g;
+  for (const m of String(text || "").matchAll(orgRe)) hits.add(m[0]);
+  for (const m of String(text || "").matchAll(qRe)) hits.add(m[0]);
+  if (!hits.size) return "";
+
+  const out = [];
+  for (const bid of hits) {
+    const isOrg = bid.startsWith("org-");
+    const isActive = isOrg ? activeMoveBatchIds.has(bid) : activeQuarantineBatchIds.has(bid);
+    if (isActive) {
+      out.push(`<div class="restore-bar" data-batch="${esc(bid)}">
+        <span class="mono">Batch <strong>${esc(bid)}</strong> moved files safely</span>
+        <button class="sm ok" onclick="restoreBatchFromChat('${esc(bid)}', this.closest('.restore-bar'))">${evaIcon("restore", 12)} Restore Files</button>
+      </div>`);
+    } else {
+      out.push(`<div class="restore-bar"><span class="mono">Batch ${esc(bid)}</span><span class="badge ok">${evaIcon("check", 11)} Restored</span></div>`);
+    }
+  }
+  return out.join("");
+}
+
+async function restoreBatchFromChat(batchId, barEl) {
+  try {
+    if (barEl) {
+      const btn = barEl.querySelector("button");
+      if (btn) { btn.disabled = true; btn.textContent = "Restoring..."; }
+    }
+    if (batchId.startsWith("org-")) {
+      const res = EVA_IN_TAURI
+        ? await tInvoke("undo_organize_ui", { batchId })
+        : await httpJson("/api/organize/undo", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ batch_id: batchId })
+          });
+      activeMoveBatchIds.delete(batchId);
+      if (barEl) barEl.innerHTML = `<span class="mono">Batch ${esc(batchId)}</span><span class="badge ok">${evaIcon("check", 11)} Restored ${res.restored ?? 0} file(s)</span>`;
+    } else {
+      const res = EVA_IN_TAURI
+        ? await tInvoke("restore_quarantine_ui", { batchId })
+        : await httpJson("/api/quarantine/restore", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ batch_id: batchId })
+          });
+      activeQuarantineBatchIds.delete(batchId);
+      if (barEl) barEl.innerHTML = `<span class="mono">Batch ${esc(batchId)}</span><span class="badge ok">${evaIcon("check", 11)} Restored ${res.restored ?? 0} item(s)</span>`;
+    }
+    await refreshStatus();
+  } catch (e) {
+    if (barEl) barEl.innerHTML += `<span class="badge bad">${esc(e?.message || e)}</span>`;
+  }
 }
 
 async function loadChat() {
   try {
     const data = EVA_IN_TAURI ? await tInvoke("get_chat_history") : await httpJson("/api/chat/history");
     activeConvId = data.conversation_id;
+    activeMoveBatchIds = new Set((data.active_move_batches || []).map(b => b.batch_id));
+    activeQuarantineBatchIds = new Set(data.active_quarantine_batches || []);
 
     const cl = document.getElementById("convList");
     const convs = data.conversations || [{ id: data.conversation_id, title: data.title || `Session #${data.conversation_id}` }];
     cl.innerHTML = convs.map(c =>
       `<div class="conv-item ${c.id === activeConvId ? "active" : ""}" onclick="switchConv(${c.id})">
-        <span>#${c.id} ${esc(c.title)}</span>
+        <span>${esc(c.title)}</span>
       </div>`
     ).join("");
 
@@ -161,16 +269,17 @@ async function loadChat() {
         lastPrompt = m.content;
         appendBubble("user", m.content);
       } else {
+        const restoreHtml = buildRestoreHtmlForText(m.content);
         const footer = `<div class="msg-footer">
           ${m.tool_summary ? `<span class="mono">tools: ${esc(m.tool_summary)}</span>` : ""}
-          <button class="sm ok" data-p="${esc(prevU)}" onclick="sendFeedback('good', this.dataset.p)">👍</button>
-          <button class="sm danger" data-p="${esc(prevU)}" onclick="sendFeedback('bad', this.dataset.p)">👎 Fix</button>
+          <button class="sm ok" data-p="${esc(prevU)}" onclick="sendFeedback('good', this.dataset.p)" title="Good reply">${evaIcon("thumbsUp", 12)}</button>
+          <button class="sm danger" data-p="${esc(prevU)}" onclick="sendFeedback('bad', this.dataset.p)">${evaIcon("thumbsDown", 12)} Fix</button>
         </div>`;
-        appendBubble("assistant", m.content, footer);
+        appendBubble("assistant", m.content, restoreHtml + footer);
       }
     }
     for (const p of pendingList) {
-      appendBubble("assistant", `Pending action: **${p.target}** (\`${p.action}\`)`, buildPendingHtml(p));
+      appendBubble("assistant", `Pending approval: **${p.target}** (\`${p.action}\`)`, buildPendingHtml(p));
     }
   } catch (e) {
     const msg = String(e?.message || e);
@@ -197,7 +306,17 @@ async function resolveAction(proposalId, approve, el) {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ proposal_id: proposalId, approve })
       });
-  if (el) el.innerHTML = `<span class="badge ${approve ? "ok" : "warn"}">${esc(res.message)}</span>`;
+  if (el) {
+    let extra = `<span class="badge ${approve ? "ok" : "warn"}">${esc(res.message)}</span>`;
+    const m = String(res.message || "").match(/\b(org-\d{8}-\d{6}-\d+|q-\d{8}-\d{6}-\d+)\b/);
+    if (approve && m) {
+      const bid = m[1];
+      if (bid.startsWith("org-")) activeMoveBatchIds.add(bid);
+      else activeQuarantineBatchIds.add(bid);
+      extra += buildRestoreHtmlForText(bid);
+    }
+    el.innerHTML = extra;
+  }
   await refreshStatus();
 }
 
@@ -225,6 +344,35 @@ function onChatKey(ev) {
   }
 }
 
+function createLiveProgressBubble(initialLabel) {
+  const box = document.getElementById("chatMessages");
+  const div = document.createElement("div");
+  div.className = "msg assistant progress-bubble";
+  liveProgressSteps = [initialLabel];
+  div.innerHTML = renderProgressInner(initialLabel, []);
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function renderProgressInner(current, past) {
+  const pastHtml = past.length
+    ? `<div class="progress-steps">${past.map(s => `<div>${evaIcon("check", 11)} ${esc(s)}</div>`).join("")}</div>`
+    : "";
+  return `<div class="progress-row">${evaIcon("spinner", 14, "eva-spin")} <span>${esc(current)}</span></div>${pastHtml}`;
+}
+
+function updateLiveProgress(detail) {
+  if (!liveProgressEl || !detail) return;
+  const last = liveProgressSteps[liveProgressSteps.length - 1];
+  if (last === detail) return;
+  const past = liveProgressSteps.slice(-3);
+  liveProgressSteps.push(detail);
+  liveProgressEl.innerHTML = renderProgressInner(detail, past);
+  const box = document.getElementById("chatMessages");
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
 async function sendChat() {
   const inp = document.getElementById("chatInput");
   const text = inp.value.trim();
@@ -233,20 +381,32 @@ async function sendChat() {
   lastPrompt = text;
   document.getElementById("btnSend").disabled = true;
   appendBubble("user", text);
-  document.getElementById("chatStatus").textContent = "Thinking...";
+
+  const thinkLevel = document.getElementById("thinkLevel")?.value || "off";
+  const modelTarget = document.getElementById("modelSelect")?.value || null;
+  document.getElementById("chatStatus").textContent = `Processing (think: ${thinkLevel})...`;
+  liveProgressEl = createLiveProgressBubble("Starting turn...");
 
   try {
-    const think = document.getElementById("chkThink").checked;
     const attachClipboard = document.getElementById("chkClipCtx").checked;
     const attachWindow = document.getElementById("chkWinCtx").checked;
     const res = EVA_IN_TAURI
-      ? await tInvoke("send_chat_message", { message: text, think, attachClipboard, attachWindow })
+      ? await tInvoke("send_chat_message", {
+          message: text,
+          thinkLevel,
+          think: thinkLevel !== "off",
+          modelTarget,
+          attachClipboard,
+          attachWindow
+        })
       : await httpJson("/api/chat", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, think })
+          body: JSON.stringify({ message: text, think_level: thinkLevel })
         });
 
-    let extra = "";
+    if (liveProgressEl) { liveProgressEl.remove(); liveProgressEl = null; }
+
+    let extra = buildRestoreHtmlForText(res.answer);
     if (res.pending_actions && res.pending_actions.length) {
       extra += res.pending_actions.map(buildPendingHtml).join("");
     }
@@ -255,17 +415,20 @@ async function sendChat() {
     if (res.tool_trace && res.tool_trace.length) badges.push(`<span class="mono">${esc(res.tool_trace.join(" • "))}</span>`);
     extra += `<div class="msg-footer">
       ${badges.join(" ")}
-      <button class="sm ok" data-p="${esc(text)}" onclick="sendFeedback('good', this.dataset.p)">👍</button>
-      <button class="sm danger" data-p="${esc(text)}" onclick="sendFeedback('bad', this.dataset.p)">👎 Fix</button>
+      <button class="sm ok" data-p="${esc(text)}" onclick="sendFeedback('good', this.dataset.p)" title="Good reply">${evaIcon("thumbsUp", 12)}</button>
+      <button class="sm danger" data-p="${esc(text)}" onclick="sendFeedback('bad', this.dataset.p)">${evaIcon("thumbsDown", 12)} Fix</button>
     </div>`;
     appendBubble("assistant", res.answer, extra);
     document.getElementById("chatStatus").textContent = `Ready (${res.speed_tps ? res.speed_tps.toFixed(1) + " t/s" : "done"}).`;
     if (EVA_IN_TAURI && document.getElementById("chkAutoSpeak").checked) {
       tInvoke("voice_speak_ui", { text: res.answer, play: true }).catch(() => {});
     }
+    await loadChat();
     await refreshStatus();
   } catch (e) {
+    if (liveProgressEl) { liveProgressEl.remove(); liveProgressEl = null; }
     document.getElementById("chatStatus").textContent = `Error: ${e.message || e}`;
+    appendBubble("assistant", `Error: ${e.message || e}`);
   } finally {
     document.getElementById("btnSend").disabled = false;
     inp.focus();
@@ -300,8 +463,9 @@ async function browseVault(rel) {
       const childRel = rel ? `${rel}\\${it.name}` : it.name;
       const click = it.is_dir ? `data-rel="${esc(childRel)}" onclick="browseVault(this.dataset.rel)"` : "";
       const kb = it.is_dir ? "DIR" : `${(it.size_bytes / 1024).toFixed(1)} KB`;
+      const icon = it.is_dir ? evaIcon("folder", 14) : evaIcon("file", 14);
       return `<div class="row" ${click} style="${it.is_dir ? "cursor:pointer" : ""}">
-        <span>${it.is_dir ? "📁" : "📄"} ${esc(it.name)}</span><span class="mono">${kb}</span>
+        <span style="display:inline-flex;align-items:center;gap:7px">${icon} ${esc(it.name)}</span><span class="mono">${kb}</span>
       </div>`;
     }).join("") || `<div class="mono">Empty folder.</div>`;
   } catch (e) {
@@ -327,10 +491,14 @@ async function scanTemp() {
 async function scanDupes() {
   const p = document.getElementById("dupePath").value.trim();
   if (!p || !EVA_IN_TAURI) return;
-  const rep = await tInvoke("scan_duplicates", { path: p });
-  document.getElementById("storageResults").innerHTML =
-    `<div class="row"><strong>${rep.duplicate_group_count} duplicate group(s), ${rep.total_reclaimable_mb} MB reclaimable</strong></div>` +
-    (rep.groups || []).map(g => `<div class="row"><span class="mono">${esc(g.paths.join(" | "))}</span><button class="sm danger" onclick="quarantineGroup(${esc(JSON.stringify(g.paths.slice(1)))})">Quarantine Extras</button></div>`).join("");
+  try {
+    const rep = await tInvoke("scan_duplicates", { path: p });
+    document.getElementById("storageResults").innerHTML =
+      `<div class="row"><strong>${rep.duplicate_group_count} duplicate group(s), ${rep.total_reclaimable_mb} MB reclaimable</strong></div>` +
+      (rep.groups || []).map(g => `<div class="row"><span class="mono">${esc(g.paths.join(" | "))}</span><button class="sm danger" onclick="quarantineGroup(${esc(JSON.stringify(g.paths.slice(1)))})">Quarantine Extras</button></div>`).join("");
+  } catch (e) {
+    document.getElementById("storageResults").innerHTML = `<div class="mono">Error: ${esc(e?.message || e)}</div>`;
+  }
 }
 
 async function quarantineGroup(paths) {
@@ -341,11 +509,15 @@ async function quarantineGroup(paths) {
 async function organizeFolder() {
   const dir = document.getElementById("orgDir").value.trim();
   if (!dir) return;
-  const rep = EVA_IN_TAURI
-    ? await tInvoke("organize_folder_ui", { dir, reason: "studio organize" })
-    : await httpJson("/api/organize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir }) });
-  document.getElementById("chatStatus").textContent = `Organized ${rep.moved_count} file(s) -> batch ${rep.batch_id}`;
-  await loadQuarantineAndMoves();
+  try {
+    const rep = EVA_IN_TAURI
+      ? await tInvoke("organize_folder_ui", { dir, reason: "studio organize" })
+      : await httpJson("/api/organize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dir }) });
+    document.getElementById("chatStatus").textContent = `Organized ${rep.moved_count} file(s) -> batch ${rep.batch_id}`;
+    await loadQuarantineAndMoves();
+  } catch (e) {
+    document.getElementById("chatStatus").textContent = `Organize error: ${esc(e?.message || e)}`;
+  }
 }
 
 async function loadQuarantineAndMoves() {
@@ -354,10 +526,23 @@ async function loadQuarantineAndMoves() {
     `<div class="row"><span>Quarantine ${esc(b.batch_id)} (${b.file_count} files, ${b.status})</span>
       ${b.status === "active" && EVA_IN_TAURI ? `<button class="sm ok" onclick="restoreQ('${esc(b.batch_id)}')">Restore</button>` : ""}</div>`
   ).join("");
+  const seenOrg = new Set();
+  const orgBars = [];
+  for (const m of (data.file_moves || [])) {
+    if (m.status === "moved" && !seenOrg.has(m.batch_id)) {
+      seenOrg.add(m.batch_id);
+      orgBars.push(`<div class="row"><span>Move Batch ${esc(m.batch_id)}</span>${EVA_IN_TAURI ? `<button class="sm ok" onclick="undoOrg('${esc(m.batch_id)}')">${evaIcon("restore", 12)} Undo</button>` : ""}</div>`);
+    }
+  }
   const mHtml = (data.file_moves || []).slice(0, 8).map(m =>
-    `<div class="row"><span class="mono">${esc(m.batch_id)}: ${esc(m.source_path)} → ${esc(m.dest_path)}</span><span class="badge">${esc(m.status)}</span></div>`
+    `<div class="row"><span class="mono">${esc(m.batch_id)}: ${esc(m.source_path)} -> ${esc(m.dest_path)}</span><span class="badge">${esc(m.status)}</span></div>`
   ).join("");
-  document.getElementById("quarantineList").innerHTML = qHtml + mHtml || `<div class="mono">No quarantine or move records.</div>`;
+  document.getElementById("quarantineList").innerHTML = orgBars.join("") + qHtml + mHtml || `<div class="mono">No quarantine or move records.</div>`;
+}
+
+async function undoOrg(batchId) {
+  await tInvoke("undo_organize_ui", { batchId });
+  await loadQuarantineAndMoves();
 }
 
 async function restoreQ(batchId) {
@@ -418,7 +603,7 @@ async function pinWin(hwnd, topmost) { await tInvoke("pin_window_ui", { hwnd, to
 async function snapWin(hwnd, preset) { await tInvoke("snap_window_ui", { hwnd, preset }); }
 async function resetWindows() { await tInvoke("restore_all_windows_ui"); await loadGuardian(); }
 
-// --- TAB 4: BRAIN & WORLD ---
+// --- TAB 4: BRAIN, WORLD MODEL & RAG ---
 async function loadBrainData() {
   const d = EVA_IN_TAURI ? await tInvoke("get_brain_data") : { world_facts: await httpJson("/api/world"), memories: [], knowledge_docs: [] };
   document.getElementById("worldList").innerHTML = (d.world_facts || []).map(f =>
@@ -675,7 +860,7 @@ function showCaptureCard(cap) {
   if (!box) return;
   box.innerHTML = `<div style="margin-top:8px">
     <div><strong>${esc(cap.title)}</strong> <button class="sm primary" onclick='pinSticky(${JSON.stringify(cap.title)}, ${JSON.stringify(cap.data_url)})'>Pin Sticky Note</button></div>
-    <img src="${cap.data_url}" style="max-width:100%;border-radius:8px;margin-top:6px;border:1px solid var(--border)" />
+    <img src="${cap.data_url}" style="max-width:100%;border-radius:6px;margin-top:6px;border:1px solid var(--border)" />
   </div>`;
 }
 
@@ -685,6 +870,7 @@ function pinSticky(title, imageDataUrl) {
 
 if (window.__TAURI__ && window.__TAURI__.event) {
   window.__TAURI__.event.listen("eva://capture-ready", ev => showCaptureCard(ev.payload));
+  window.__TAURI__.event.listen("eva://chat-progress", ev => updateLiveProgress(ev.payload?.detail));
 }
 
 refreshStatus();

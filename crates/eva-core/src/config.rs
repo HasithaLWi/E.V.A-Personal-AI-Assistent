@@ -1,5 +1,42 @@
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkLevel {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "medium" | "med" | "on" | "true" => Self::Medium,
+            "high" | "max" => Self::High,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn params(&self, base_temp: f32, base_tokens: u32) -> (bool, f32, u32) {
+        match self {
+            Self::Off => (false, base_temp, base_tokens),
+            Self::Low => (true, 0.35, 768),
+            Self::Medium => (true, 0.6, 1280),
+            Self::High => (true, 0.7, 2048),
+        }
+    }
+}
+
 /// Runtime configuration for E.V.A., rooted on `D:\PersonalAI` by default
 /// so models, databases, knowledge, skills, logs, and backups stay off `C:`.
 #[derive(Debug, Clone)]

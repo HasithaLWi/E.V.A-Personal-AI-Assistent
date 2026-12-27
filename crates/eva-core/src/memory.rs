@@ -2189,6 +2189,16 @@ impl BrainStore {
         Ok(())
     }
 
+    pub fn list_active_move_batches(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT batch_id, COUNT(*) FROM file_moves WHERE status = 'moved' GROUP BY batch_id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn rename_conversation(&self, id: i64, new_title: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let n = self.conn.execute(

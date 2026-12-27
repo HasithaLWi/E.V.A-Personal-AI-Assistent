@@ -11,6 +11,7 @@ use eva_core::memory::BrainStore;
 use eva_core::rag;
 use eva_core::skills;
 use eva_core::watchdog;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -77,11 +78,13 @@ fn main() {
             supervisor,
             overrides_path,
             last_capture: Mutex::new(None),
+            sticky_images: Mutex::new(HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_studio_status,
             commands::start_local_brain,
             commands::stop_local_brain,
+            commands::select_model_ui,
             commands::toggle_global_stop,
             commands::run_watchdog_now,
             commands::get_chat_history,
@@ -137,6 +140,7 @@ fn main() {
             commands::restore_all_windows_ui,
             commands::capture_foreground_window_ui,
             commands::get_last_capture,
+            commands::get_sticky_payload,
             commands::open_sticky_note,
             commands::open_companion_tool,
             commands::log_ui_error,

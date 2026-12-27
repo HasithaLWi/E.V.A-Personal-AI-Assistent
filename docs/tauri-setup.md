@@ -14,3 +14,6 @@ cd /d e:\E.V.A\desktop-shell\src-tauri
 cargo build --release
 ```
 Make sure `eva-daemon.exe` is running on `http://127.0.0.1:18081` so the window loads the live dashboard immediately.
+
+
+

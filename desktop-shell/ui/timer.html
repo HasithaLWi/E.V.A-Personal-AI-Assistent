@@ -3,12 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <title>E.V.A. Focus Timer</title>
+  <link rel="stylesheet" href="tokens.css" />
   <style>
-    body { margin: 0; background: #0b101b; color: #e6edf7; font-family: "Segoe UI", sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; gap: 14px; }
-    .time { font-size: 46px; font-weight: 700; font-family: Consolas, monospace; color: #60a5fa; }
+    html, body {
+      height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    }
+    .time { font-size: 46px; font-weight: 600; font-family: Consolas, monospace; color: var(--text); letter-spacing: 0.04em; }
     .row { display: flex; gap: 8px; }
-    button { background: #172133; border: 1px solid #2b3c5e; color: #fff; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; }
-    button.primary { background: #1d4ed8; border-color: #3b82f6; }
   </style>
 </head>
 <body>

@@ -4,47 +4,96 @@
   <meta charset="UTF-8" />
   <title>E.V.A. Studio Installer</title>
   <style>
-    :root { --bg: #080c14; --card: #111927; --border: #24324c; --text: #eaf0f8; --muted: #8ea0bb; --accent: #4f9cff; --ok: #34d399; }
-    * { box-sizing: border-box; }
-    body { margin: 0; height: 100vh; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; border: 1px solid #263859; }
-    .titlebar { height: 42px; background: #0c121e; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; padding: 0 14px; cursor: grab; user-select: none; }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
-    .orb { width: 14px; height: 14px; border-radius: 50%; background: radial-gradient(circle at 32% 32%, #9fd0ff, #3b82f6); box-shadow: 0 0 10px rgba(79,156,255,0.85); }
-    .win-btns button { background: transparent; border: none; color: var(--muted); font-size: 14px; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
-    .win-btns button:hover { background: #1e293b; color: #fff; }
+    :root {
+      --bg: #0e1013;
+      --rail: #14171c;
+      --surface: #191d24;
+      --surface-2: #20252e;
+      --input: #111419;
+      --border: #282e3a;
+      --text: #e5e8ee;
+      --muted: #8b93a4;
+      --accent: #3562b8;
+      --accent-hover: #3f6ec7;
+      --ok: #38a172;
+      --ok-bg: #152820;
+      --ok-border: #234737;
+      --warn: #c78d2e;
+      --warn-bg: #292114;
+      --warn-border: #4a3a1e;
+    }
+    * { box-sizing: border-box; box-shadow: none !important; }
+    body {
+      margin: 0; height: 100vh; background: var(--bg); color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column;
+      border: 1px solid var(--border);
+    }
+    .titlebar {
+      height: 42px; background: var(--rail); border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; padding: 0 14px;
+      cursor: grab; user-select: none;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13px; }
+    .brand-mark {
+      width: 22px; height: 22px; border-radius: 5px; background: var(--surface-2);
+      border: 1px solid var(--border); display: inline-flex; align-items: center; justify-content: center;
+      color: #c5d6f6;
+    }
+    .win-btns { display: flex; gap: 4px; }
+    .win-btns button {
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      cursor: pointer; padding: 4px 8px; border-radius: 5px; display: inline-flex; align-items: center;
+    }
+    .win-btns button:hover { background: var(--surface-2); border-color: var(--border); color: var(--text); }
     .body { flex: 1; padding: 22px 26px; display: flex; flex-direction: column; justify-content: space-between; }
-    h1 { margin: 0 0 6px; font-size: 22px; }
-    .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
-    .row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; font-size: 13px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 13px 15px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; font-size: 12.5px; border-bottom: 1px solid var(--border); }
     .row:last-child { border-bottom: none; }
-    input[type="text"] { width: 100%; background: #090d14; border: 1px solid var(--border); color: var(--text); padding: 9px 11px; border-radius: 8px; font-size: 13px; margin-top: 6px; }
-    .checks { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--muted); }
-    .badge { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .ok { background: #064e3b; color: var(--ok); }
-    .warn { background: #422006; color: #fbbf24; }
+    input[type="text"] {
+      width: 100%; background: var(--input); border: 1px solid var(--border); color: var(--text);
+      padding: 8px 10px; border-radius: 6px; font-size: 12.5px; margin-top: 6px;
+    }
+    input[type="text"]:focus { outline: none; border-color: var(--accent); }
+    .checks { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; color: var(--muted); }
+    .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
+    .ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+    .warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
     .footer { display: flex; justify-content: space-between; align-items: center; padding-top: 12px; border-top: 1px solid var(--border); }
-    button.act { background: #1d4ed8; border: 1px solid #3b82f6; color: #fff; border-radius: 8px; padding: 9px 18px; font-weight: 600; cursor: pointer; font-size: 13px; }
-    button.sec { background: #172133; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 9px 16px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.act { background: var(--accent); border: 1px solid var(--accent); color: #ffffff; border-radius: 6px; padding: 8px 16px; font-weight: 600; cursor: pointer; font-size: 12.5px; }
+    button.act:hover:not(:disabled) { background: var(--accent-hover); }
+    button.act:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.sec { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 8px 14px; font-weight: 500; cursor: pointer; font-size: 12.5px; }
+    button.sec:hover { border-color: #373f4f; }
     .step { display: none; }
     .step.active { display: block; }
-    .progress { height: 8px; background: #182234; border-radius: 99px; overflow: hidden; margin-top: 12px; }
-    .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #34d399); transition: width 0.35s ease; }
+    .progress { height: 6px; background: var(--input); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; margin-top: 12px; }
+    .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.3s ease; }
   </style>
 </head>
 <body>
   <div class="titlebar" data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region><div class="orb"></div> E.V.A. Studio Installer v0.4.0</div>
+    <div class="brand" data-tauri-drag-region>
+      <span class="brand-mark">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      </span>
+      E.V.A. Studio Installer v0.4.0
+    </div>
     <div class="win-btns">
-      <button onclick="win.minimize()">—</button>
-      <button onclick="win.close()">×</button>
+      <button onclick="win.minimize()" aria-label="Minimize">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+      <button onclick="win.close()" aria-label="Close">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
     </div>
   </div>
   <div class="body">
     <div>
       <div class="step active" id="step-1">
         <h1>Install E.V.A. Studio on D:</h1>
-        <div class="sub">Zero C: drive bloat — installs binaries, shortcuts, and data roots strictly where you choose.</div>
+        <div class="sub">Keeps OS C: drive clean — installs binaries, shortcuts, and data roots strictly where you choose.</div>
         <div class="card">
           <strong>Install Folder</strong>
           <input type="text" id="installDir" value="D:\PersonalAI\App" />
@@ -53,7 +102,7 @@
         <div class="card checks">
           <label><input type="checkbox" id="chkDesktop" checked /> Create Desktop shortcut (<code>E.V.A. Studio</code>)</label>
           <label><input type="checkbox" id="chkStartMenu" checked /> Create Start Menu entry &amp; per-user Windows Uninstall entry</label>
-          <label><input type="checkbox" id="chkDirs" checked /> Initialize <code>D:\PersonalAI</code> workspace folders cleanly</label>
+          <label><input type="checkbox" id="chkDirs" checked /> Initialize <code>D:\PersonalAI</code> workspace folders</label>
         </div>
       </div>
 
@@ -68,13 +117,13 @@
         <div class="sub" id="doneSub">Extracting binaries and creating shortcuts...</div>
         <div class="card">
           <div class="progress"><div class="progress-bar" id="pbar"></div></div>
-          <div id="installLog" style="margin-top:12px;font-family:Consolas,monospace;font-size:12px;color:#93c5fd;">Preparing...</div>
+          <div id="installLog" style="margin-top:12px;font-family:Consolas,monospace;font-size:12px;color:var(--muted);">Preparing...</div>
         </div>
       </div>
     </div>
 
     <div class="footer">
-      <span id="statusTxt" style="color:#8ea0bb;font-size:12px;">Zero Admin UAC required</span>
+      <span id="statusTxt" style="color:var(--muted);font-size:12px;">Zero Admin UAC required</span>
       <div style="display:flex;gap:8px">
         <button class="sec" id="btnBack" style="display:none" onclick="goStep(1)">Back</button>
         <button class="act" id="btnNext" onclick="nextClick()">Continue</button>
@@ -97,7 +146,7 @@
     const yn = (b, okTxt, missTxt) => `<span class="badge ${b ? "ok" : "warn"}">${b ? okTxt : missTxt}</span>`;
     document.getElementById("envChecks").innerHTML = [
       `<div class="row"><span>llama.cpp Vulkan Runtime</span>${yn(envData.has_vulkan_runtime, "Detected (Reused)", "Missing — add to D:\\PersonalAI\\Runtime")}</div>`,
-      `<div class="row"><span>Qwen3-1.7B GGUF Model</span>${yn(envData.has_qwen_model, "Detected (Reused)", "Missing — add to D:\\PersonalAI\\Models")}</div>`,
+      `<div class="row"><span>Qwen3 GGUF Model</span>${yn(envData.has_qwen_model, "Detected (Reused)", "Missing — add to D:\\PersonalAI\\Models")}</div>`,
       `<div class="row"><span>Whisper STT &amp; Piper TTS</span>${yn(envData.has_whisper && envData.has_piper, "Ready", "Optional")}</div>`,
       `<div class="row"><span>Embedded Release Archive</span>${yn(envData.payload_embedded, "Bundled", "Local Dev Copy Mode")}</div>`
     ].join("");
@@ -126,7 +175,7 @@
           initDataDirs: document.getElementById("chkDirs").checked,
         });
         document.getElementById("pbar").style.width = "100%";
-        document.getElementById("doneTitle").textContent = "E.V.A. Studio Installed!";
+        document.getElementById("doneTitle").textContent = "E.V.A. Studio Installed";
         document.getElementById("doneSub").textContent = res.message;
         document.getElementById("installLog").textContent =
           `Files: ${(res.installed_files || []).join(", ")} | Desktop: ${res.desktop_shortcut} | Start Menu: ${res.start_menu_shortcut} | Uninstall Entry: ${res.registry_registered}`;

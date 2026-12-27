@@ -1,5 +1,5 @@
 use crate::authority::{self, ActionProposal, ConfirmFn};
-use crate::config::EvaConfig;
+use crate::config::{EvaConfig, ThinkLevel};
 use crate::guardian;
 use crate::learning;
 use crate::llm::{ChatMessage, LlmClient, ToolCall, ToolFunctionCall};
@@ -21,13 +21,13 @@ use std::time::Instant;
 /// cache stays warm (~900 tokens cached across turns).
 const STATIC_SYSTEM_PROMPT: &str = r#"You are E.V.A. (Evolving Virtual Assistant), a local-first Windows guardian and personal companion.
 Rules:
-1. Only call the allowlisted tools when needed. Never invent file paths, process states, or disk numbers.
-2. Read-only tools run automatically. Action tools (manage_app, quarantine_files) require user Y/N confirmation in Rust and obey Global Stop and protected apps.
+1. Only call allowlisted tools when needed. Never invent file paths, process states, or disk numbers.
+2. Read-only tools run automatically. Action tools (manage_app, create_folder, open_folder, quarantine_files, organize_files) require user Approve/Deny confirmation and obey Global Stop and protected paths.
 3. Never run raw shell commands, permanently delete files, format drives, or disable Windows Defender—refuse clearly.
-4. If multiple projects or targets match and the user was ambiguous, ask which one they mean instead of guessing.
+4. Choose the exact folder tool: use list_folder to inspect a folder, create_folder to create or rename a subfolder, open_folder to open an existing folder in Explorer, and ONLY use organize_files when the user explicitly asks to sort messy files into category subfolders.
 5. Use recall_memory when the user asks about earlier conversations, preferences, projects, or saved knowledge.
 6. Keep final answers concise, factual, and grounded strictly in tool outputs and local memory.
-7. Answer the user's current question directly; never repeat an earlier cancellation or confirmation message verbatim."#;
+7. Answer ONLY the user's current message directly; never repeat earlier disk/health reports, confirmations, or cancellations unless asked."#;
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -234,8 +234,67 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "list_folder",
+                "description": "Read-only listing of subfolders and files inside a user folder (supports aliases like desktop, downloads, documents, or full paths).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Folder path or alias, e.g. 'desktop', 'downloads', 'D:\\Projects'"
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "create_folder",
+                "description": "Create a new folder or rename an existing folder inside a safe user directory (requires confirmation; never sorts other files).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "parent_path": {
+                            "type": "string",
+                            "description": "Parent directory or alias, e.g. 'desktop' or 'C:\\Users\\Hasitha\\Desktop'"
+                        },
+                        "folder_name": {
+                            "type": "string",
+                            "description": "New or target folder name, e.g. 'Hi'"
+                        },
+                        "rename_from": {
+                            "type": "string",
+                            "description": "Optional existing subfolder name or path to rename to folder_name"
+                        }
+                    },
+                    "required": ["parent_path", "folder_name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "open_folder",
+                "description": "Open an existing user folder in Windows File Explorer (requires confirmation; verify folder exists with list_folder if unsure).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Folder path to open, e.g. 'desktop\\dep' or 'D:\\PersonalAI'"
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "organize_files",
-                "description": "Sort files in a safe user folder (Downloads/Screenshots) into category subfolders with reversible SQLite undo history (requires Y/N confirmation).",
+                "description": "ONLY use when user explicitly asks to sort loose files in Downloads/Screenshots into category subfolders (reversible undo; never use to create, rename, or open a folder).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -467,7 +526,12 @@ impl<'a> EvaAgent<'a> {
         use_thinking: bool,
         confirm: ConfirmFn<'_>,
     ) -> Result<AgentTurnOutput> {
-        self.run_session_turn_inner(session, user_input, use_thinking, false, confirm)
+        let level = if use_thinking {
+            ThinkLevel::Medium
+        } else {
+            ThinkLevel::Off
+        };
+        self.run_session_turn_inner(session, user_input, level, false, confirm, None)
     }
 
     /// Runs a turn in GUI/Web mode: read-only tools execute normally, while Level 2+
@@ -479,7 +543,37 @@ impl<'a> EvaAgent<'a> {
         user_input: &str,
         use_thinking: bool,
     ) -> Result<AgentTurnOutput> {
-        self.run_session_turn_inner(session, user_input, use_thinking, true, &authority::deny_all)
+        let level = if use_thinking {
+            ThinkLevel::Medium
+        } else {
+            ThinkLevel::Off
+        };
+        self.run_session_turn_inner(
+            session,
+            user_input,
+            level,
+            true,
+            &authority::deny_all,
+            None,
+        )
+    }
+
+    /// Runs a deferred UI turn with explicit ThinkLevel and live progress callback `(stage, detail, step)`.
+    pub fn run_session_turn_with_progress(
+        &self,
+        session: &mut ConversationSession,
+        user_input: &str,
+        think_level: ThinkLevel,
+        on_progress: &mut dyn FnMut(&str, &str, usize),
+    ) -> Result<AgentTurnOutput> {
+        self.run_session_turn_inner(
+            session,
+            user_input,
+            think_level,
+            true,
+            &authority::deny_all,
+            Some(on_progress),
+        )
     }
 
     /// Executes a previously deferred tool call after explicit user click-approval in the UI.
@@ -521,11 +615,19 @@ pub fn resolve_pending_action(
         let (decision, result_json) =
             agent.execute_approved_tool(&rec.user_prompt, &rec.tool_name, &rec.arguments_json);
         let res_val: Value = serde_json::from_str(&result_json).unwrap_or_else(|_| json!({}));
-        let msg_text = res_val["message"]
-            .as_str()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Action [{}]: {}", decision, result_json));
-        let note = format!("✅ Approved `{}`: {}", rec.target, msg_text);
+        let note = if let Some(batch_id) = res_val["batch_id"].as_str().filter(|s| !s.is_empty()) {
+            let moved = res_val["moved_count"].as_u64().or_else(|| res_val["quarantined"].as_u64()).unwrap_or(0);
+            format!(
+                "Approved `{}`: processed {} file(s) (`\"batch_id\":\"{}\"`).",
+                rec.target, moved, batch_id
+            )
+        } else if let Some(err) = res_val["error"].as_str() {
+            format!("Action failed for `{}`: {}", rec.target, err)
+        } else if let Some(msg_text) = res_val["message"].as_str() {
+            format!("Approved `{}`: {}", rec.target, msg_text)
+        } else {
+            format!("Approved `{}` [{}]: {}", rec.target, decision, result_json)
+        };
         let _ = store.append_message(rec.conversation_id, "assistant", &note, Some(&rec.tool_name));
         Ok(Some((true, decision, note)))
     } else {
@@ -541,23 +643,28 @@ impl<'a> EvaAgent<'a> {
         &self,
         session: &mut ConversationSession,
         user_input: &str,
-        use_thinking: bool,
+        think_level: ThinkLevel,
         defer_mutations: bool,
         confirm: ConfirmFn<'_>,
+        mut on_progress: Option<&mut dyn FnMut(&str, &str, usize)>,
     ) -> Result<AgentTurnOutput> {
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb("preparing", "Hydrating memory & local context", 0);
+        }
         let prompt_with_ctx = self.build_context_header(user_input);
         let mut working_msgs = session.build_prompt_messages(&prompt_with_ctx);
 
-        let enable_thinking = use_thinking || self.config.enable_thinking;
-        let temperature = if enable_thinking {
+        let (cfg_think, cfg_temp, cfg_max) = think_level.params(self.config.temperature, self.config.max_tokens);
+        let enable_thinking = cfg_think || self.config.enable_thinking;
+        let temperature = if enable_thinking && !cfg_think {
             self.config.thinking_temperature
         } else {
-            self.config.temperature
+            cfg_temp
         };
-        let max_tokens = if enable_thinking {
+        let max_tokens = if enable_thinking && !cfg_think {
             self.config.thinking_max_tokens
         } else {
-            self.config.max_tokens
+            cfg_max
         };
 
         let mut tool_trace = Vec::new();
@@ -571,7 +678,15 @@ impl<'a> EvaAgent<'a> {
         let mut last_finish_reason = "unknown".to_string();
         let mut final_answer: Option<String> = None;
 
-        for _step in 0..4 {
+        for step in 0..4 {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                let detail = if step == 0 {
+                    format!("Reasoning ({})", think_level.label())
+                } else {
+                    format!("Synthesizing tool output (step {})", step + 1)
+                };
+                cb("thinking", &detail, step + 1);
+            }
             trim_working_messages_if_needed(
                 &mut working_msgs,
                 &self.tools,
@@ -612,6 +727,9 @@ impl<'a> EvaAgent<'a> {
             });
 
             for tc in &reply.tool_calls {
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb("tool", &format!("Running {}", tc.function.name), step + 1);
+                }
                 let captured_proposal: RefCell<Option<ActionProposal>> = RefCell::new(None);
                 let capture_deny = |p: &ActionProposal| -> bool {
                     *captured_proposal.borrow_mut() = Some(p.clone());
@@ -682,6 +800,10 @@ impl<'a> EvaAgent<'a> {
             })
         };
 
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb("saving", "Finalizing & saving conversation", 99);
+        }
+
         // Persist L3 full turn on disk (0 RAM overhead for past turns).
         let tool_sum_str = if tool_names.is_empty() {
             None
@@ -696,6 +818,7 @@ impl<'a> EvaAgent<'a> {
             &answer,
             tool_sum_str.as_deref(),
         )?;
+        self.maybe_auto_title(session.conversation_id, user_input);
 
         // Collapse finished turn into compact L1 working memory (dropping raw tool JSON).
         session.turns.push(CompletedTurn {
@@ -1066,13 +1189,45 @@ impl<'a> EvaAgent<'a> {
                     }
                 }
             }
+            "list_folder" => {
+                let path = args["path"].as_str().unwrap_or("");
+                match organizer::list_folder_entries(path) {
+                    Ok(v) => ("ALLOWED_READ_ONLY", v.to_string()),
+                    Err(e) => ("ERROR", json!({"error": e.to_string()}).to_string()),
+                }
+            }
+            "create_folder" => {
+                let parent = args["parent_path"].as_str().unwrap_or("");
+                let name = args["folder_name"].as_str();
+                let rename_from = args["rename_from"].as_str();
+                match organizer::create_or_rename_folder(
+                    self.config,
+                    self.store,
+                    parent,
+                    name,
+                    rename_from,
+                    confirm,
+                ) {
+                    Ok(v) => ("ALLOWED_CONFIRMED_ACTION", v.to_string()),
+                    Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
+                }
+            }
+            "open_folder" => {
+                let path = args["path"].as_str().unwrap_or("");
+                match organizer::open_folder_in_explorer(self.store, path, confirm) {
+                    Ok(v) => ("ALLOWED_CONFIRMED_ACTION", v.to_string()),
+                    Err(e) => ("BLOCKED_OR_CANCELLED", json!({"error": e.to_string()}).to_string()),
+                }
+            }
             "organize_files" => {
                 let dir_str = args["dir"].as_str().unwrap_or("").trim();
+                let resolved = organizer::resolve_user_path(dir_str)
+                    .unwrap_or_else(|_| PathBuf::from(dir_str));
                 let reason = args["reason"].as_str().unwrap_or("user folder organization");
                 match organizer::organize_folder(
                     self.config,
                     self.store,
-                    Path::new(dir_str),
+                    &resolved,
                     reason,
                     confirm,
                 ) {
@@ -1101,6 +1256,39 @@ impl<'a> EvaAgent<'a> {
         );
 
         (decision.to_string(), outcome_json)
+    }
+
+    fn maybe_auto_title(&self, conv_id: i64, user_input: &str) {
+        if let Ok(Some(conv)) = self.store.get_conversation(conv_id) {
+            let cur = conv.title.trim();
+            if cur.is_empty() || cur.eq_ignore_ascii_case("E.V.A. Session") || cur.eq_ignore_ascii_case("New Chat") {
+                let title = build_auto_title(user_input);
+                if !title.is_empty() {
+                    let _ = self.store.rename_conversation(conv_id, &title);
+                }
+            }
+        }
+    }
+}
+
+fn build_auto_title(user_input: &str) -> String {
+    let words: Vec<&str> = user_input
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != ':' && c != '\\' && c != '-'))
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .collect();
+    if words.is_empty() {
+        return "E.V.A. Session".to_string();
+    }
+    let mut joined = words.join(" ");
+    if joined.chars().count() > 38 {
+        joined = format!("{}...", joined.chars().take(35).collect::<String>());
+    }
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "E.V.A. Session".to_string(),
     }
 }
 
@@ -1359,5 +1547,47 @@ mod tests {
         assert!(!resolved.0);
         assert_eq!(resolved.1, "DENIED_BY_USER");
         assert!(store.list_pending_actions(Some(conv.id)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_tools_create_list_and_protect_os_paths() {
+        let store = BrainStore::open_in_memory().unwrap();
+        let cfg = EvaConfig::default();
+        let agent = EvaAgent::new(&cfg, &store);
+
+        let dir = std::env::temp_dir().join(format!("eva_folder_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (dec, out) = agent.execute_approved_tool(
+            "create folder Demo",
+            "create_folder",
+            &json!({"parent_path": dir.display().to_string(), "folder_name": "Demo"}).to_string(),
+        );
+        assert_eq!(dec, "ALLOWED_CONFIRMED_ACTION");
+        assert!(dir.join("Demo").is_dir());
+        assert!(out.contains("Created folder"));
+
+        let (ldec, lout) = agent.execute_approved_tool(
+            "list folder",
+            "list_folder",
+            &json!({"path": dir.display().to_string()}).to_string(),
+        );
+        assert_eq!(ldec, "ALLOWED_READ_ONLY");
+        assert!(lout.contains("Demo"));
+
+        let (bdec, _) = agent.execute_approved_tool(
+            "create in windows",
+            "create_folder",
+            r#"{"parent_path":"C:\\Windows","folder_name":"Evil"}"#,
+        );
+        assert_eq!(bdec, "BLOCKED_OR_CANCELLED");
+
+        let (off, _, m_off) = ThinkLevel::from_str_lossy("off").params(0.1, 512);
+        let (high, _, m_high) = ThinkLevel::from_str_lossy("high").params(0.1, 512);
+        assert!(!off && m_off == 512);
+        assert!(high && m_high == 2048);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

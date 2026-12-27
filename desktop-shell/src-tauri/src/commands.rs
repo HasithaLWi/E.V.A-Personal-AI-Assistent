@@ -5,7 +5,7 @@ use crate::win32_float::{
 use eva_core::agent::{self, EvaAgent};
 use eva_core::authority::{self, ActionProposal};
 use eva_core::coding;
-use eva_core::config::EvaConfig;
+use eva_core::config::{EvaConfig, ThinkLevel};
 use eva_core::guardian::{self, DiscoveredApp};
 use eva_core::learning;
 use eva_core::memory::BrainStore;
@@ -19,15 +19,17 @@ use eva_core::voice;
 use eva_core::watchdog;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 pub struct DesktopState {
     pub config: EvaConfig,
     pub supervisor: SharedSupervisor,
     pub overrides_path: PathBuf,
     pub last_capture: Mutex<Option<WindowCapture>>,
+    pub sticky_images: Mutex<HashMap<String, WindowCapture>>,
 }
 
 fn open_store(cfg: &EvaConfig) -> Result<BrainStore, String> {
@@ -91,6 +93,21 @@ pub async fn get_studio_status(state: State<'_, DesktopState>) -> Result<Value, 
             guardian::get_running_processes("memory", 10, &protected);
         let stats = store.brain_stats().map_err(|e| e.to_string())?;
         let (k_docs, k_chunks) = store.knowledge_doc_count().unwrap_or((0, 0));
+        let cloud_models: Vec<Value> = store
+            .list_provider_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "id": format!("cloud:{}", p.id),
+                    "profile_id": p.id,
+                    "name": format!("{} ({})", p.label, p.model),
+                    "provider": p.provider,
+                    "model": p.model,
+                    "key_source": providers::provider_key_source(&p),
+                })
+            })
+            .collect();
 
         Ok(json!({
             "is_tauri": true,
@@ -98,6 +115,7 @@ pub async fn get_studio_status(state: State<'_, DesktopState>) -> Result<Value, 
             "llm_url": cfg.llm_base_url,
             "llm_online": brain.online,
             "brain_process": brain,
+            "cloud_models": cloud_models,
             "global_stop": store.is_global_stop_active().unwrap_or(false),
             "ram_used_gb": ram_used_gb,
             "ram_total_gb": ram_total_gb,
@@ -108,6 +126,26 @@ pub async fn get_studio_status(state: State<'_, DesktopState>) -> Result<Value, 
             "knowledge_docs": k_docs,
             "knowledge_chunks": k_chunks,
         }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn select_model_ui(
+    state: State<'_, DesktopState>,
+    target: String,
+    mode: String,
+) -> Result<BrainProcessStatus, String> {
+    let cfg = state.config.clone();
+    let sup_arc = std::sync::Arc::clone(&state.supervisor);
+    run_blocking(move || {
+        let mut sup = sup_arc.lock().unwrap();
+        if target.starts_with("cloud:") {
+            sup.set_active_model_target(&cfg, &target);
+            Ok(sup.poll_status(&cfg))
+        } else {
+            Ok(sup.switch_local_model(&cfg, &target, &mode))
+        }
     })
     .await
 }
@@ -191,6 +229,19 @@ pub async fn get_chat_history(state: State<'_, DesktopState>) -> Result<Value, S
         let msgs = store.recent_messages(conv.id, 40).map_err(|e| e.to_string())?;
         let pending = store.list_pending_actions(Some(conv.id)).unwrap_or_default();
         let all_convs = store.list_conversations(25).unwrap_or_default();
+        let active_move_batches: Vec<Value> = store
+            .list_active_move_batches()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(batch_id, count)| json!({"batch_id": batch_id, "count": count}))
+            .collect();
+        let active_quarantine_batches: Vec<String> = store
+            .list_quarantine_batches()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.status == "active")
+            .map(|b| b.batch_id)
+            .collect();
         Ok(json!({
             "conversation_id": conv.id,
             "title": conv.title,
@@ -198,6 +249,8 @@ pub async fn get_chat_history(state: State<'_, DesktopState>) -> Result<Value, S
             "messages": msgs,
             "pending_actions": pending,
             "conversations": all_convs,
+            "active_move_batches": active_move_batches,
+            "active_quarantine_batches": active_quarantine_batches,
         }))
     })
     .await
@@ -243,14 +296,37 @@ pub async fn rename_conversation(
 
 #[tauri::command]
 pub async fn send_chat_message(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     message: String,
-    think: bool,
+    think_level: Option<String>,
+    think: Option<bool>,
+    model_target: Option<String>,
     attach_clipboard: bool,
     attach_window: bool,
 ) -> Result<Value, String> {
     let cfg = state.config.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let active_target = {
+        let sup = state.supervisor.lock().unwrap();
+        model_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| sup.active_model_target())
+    };
+    let level = match think_level.as_deref() {
+        Some(s) => ThinkLevel::from_str_lossy(s),
+        None => {
+            if think.unwrap_or(false) {
+                ThinkLevel::Medium
+            } else {
+                ThinkLevel::Off
+            }
+        }
+    };
+
+    run_blocking(move || {
         let mut prompt = message.trim().to_string();
         if prompt.is_empty() {
             return Err("Message cannot be empty".into());
@@ -272,10 +348,52 @@ pub async fn send_chat_message(
         }
 
         let store = open_store(&cfg)?;
+        if let Some(profile_id) = active_target.strip_prefix("cloud:") {
+            let _ = app.emit(
+                "eva://chat-progress",
+                json!({"stage": "cloud", "detail": format!("Consulting cloud model ({})...", profile_id), "step": 1}),
+            );
+            let conv = store.get_or_create_active_conversation().map_err(|e| e.to_string())?;
+            let allow = |_: &ActionProposal| -> bool { true };
+            let (_, resp) = providers::consult_with_failover(
+                &cfg,
+                &store,
+                profile_id,
+                "Studio Chat",
+                &prompt,
+                &allow,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = store.append_message(conv.id, "user", &prompt, None);
+            let _ = store.append_message(conv.id, "assistant", &resp.content, Some(&format!("cloud:{}", resp.model)));
+            if conv.title.eq_ignore_ascii_case("E.V.A. Session") {
+                let title: String = prompt.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+                if !title.is_empty() {
+                    let _ = store.rename_conversation(conv.id, &title);
+                }
+            }
+            return Ok(json!({
+                "conversation_id": conv.id,
+                "answer": resp.content,
+                "tool_trace": [format!("cloud:{} ({})", resp.provider_id, resp.model)],
+                "route_hint": "cloud",
+                "learned_fact_ids": [],
+                "compacted": false,
+                "pending_actions": [],
+                "speed_tps": null,
+            }));
+        }
+
         let agent = EvaAgent::new(&cfg, &store);
         let mut session = agent.start_session(true).map_err(|e| e.to_string())?;
+        let mut emit_progress = |stage: &str, detail: &str, step: usize| {
+            let _ = app.emit(
+                "eva://chat-progress",
+                json!({"stage": stage, "detail": detail, "step": step}),
+            );
+        };
         let out = agent
-            .run_session_turn_deferred(&mut session, &prompt, think)
+            .run_session_turn_with_progress(&mut session, &prompt, level, &mut emit_progress)
             .map_err(|e| e.to_string())?;
 
         let pending_ui: Vec<Value> = out
@@ -304,7 +422,6 @@ pub async fn send_chat_message(
         }))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1129,15 +1246,29 @@ pub fn get_last_capture(state: State<DesktopState>) -> Option<WindowCapture> {
 }
 
 #[tauri::command]
-pub fn open_sticky_note(app: AppHandle, title: String, image_data_url: String) -> Result<String, String> {
-    let label = format!(
-        "sticky-{}",
-        chrono::Utc::now().timestamp_millis()
-    );
-    let url = format!("sticky.html?title={}&img={}", url_enc(&title), url_enc(&image_data_url));
-    let _win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
+pub async fn open_sticky_note(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    title: String,
+    image_data_url: String,
+) -> Result<String, String> {
+    let label = format!("sticky-{}", chrono::Utc::now().timestamp_millis());
+    {
+        let mut map = state.sticky_images.lock().unwrap();
+        map.insert(
+            label.clone(),
+            WindowCapture {
+                file_name: String::new(),
+                path: String::new(),
+                title: title.clone(),
+                data_url: image_data_url,
+            },
+        );
+    }
+    let url = format!("sticky.html?id={}&title={}", url_enc(&label), url_enc(&title));
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(&format!("Sticky — {}", title))
-        .inner_size(340.0, 260.0)
+        .inner_size(360.0, 270.0)
         .always_on_top(true)
         .decorations(false)
         .resizable(true)
@@ -1148,7 +1279,12 @@ pub fn open_sticky_note(app: AppHandle, title: String, image_data_url: String) -
 }
 
 #[tauri::command]
-pub fn open_companion_tool(app: AppHandle, kind: String) -> Result<String, String> {
+pub fn get_sticky_payload(state: State<DesktopState>, id: String) -> Option<WindowCapture> {
+    state.sticky_images.lock().unwrap().get(&id).cloned()
+}
+
+#[tauri::command]
+pub async fn open_companion_tool(app: AppHandle, kind: String) -> Result<String, String> {
     let (label, title, url, is_external) = match kind.as_str() {
         "scratchpad" => ("tool-scratchpad", "E.V.A. Scratchpad", "scratchpad.html", false),
         "timer" => ("tool-timer", "E.V.A. Focus Timer", "timer.html", false),
@@ -1159,6 +1295,7 @@ pub fn open_companion_tool(app: AppHandle, kind: String) -> Result<String, Strin
     };
     if let Some(existing) = app.get_webview_window(label) {
         let _ = existing.show();
+        let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(label.to_string());
     }
@@ -1169,7 +1306,7 @@ pub fn open_companion_tool(app: AppHandle, kind: String) -> Result<String, Strin
     };
     WebviewWindowBuilder::new(&app, label, wurl)
         .title(title)
-        .inner_size(520.0, 640.0)
+        .inner_size(520.0, 620.0)
         .always_on_top(!is_external)
         .build()
         .map_err(|e| e.to_string())?;
